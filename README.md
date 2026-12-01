@@ -11,6 +11,9 @@ No subscriptions, no accounts, no telemetry, and zero bundled ML bloat (`~9.2 MB
 
 </div>
 
+> [!NOTE]
+> **Platform Support:** Primary development and testing happen on **Windows 10/11**. macOS (`.dmg`) and Linux (`.AppImage` / `.deb`) installers are built automatically in CI, but they are **untested** because I run Windows—feedback and bug reports from macOS/Linux testers are welcome!
+
 ## How Storage & Activation Work
 
 Cosmic Font Foundry separates your **font archive** from **permanently installed Windows fonts** so your font menus in Word, Illustrator, and Photoshop stay fast and clutter-free:
