@@ -1,5 +1,6 @@
 //! Integration tests for user font activation/deactivation using temporary directories and
 //! isolated HKCU test registry keys (without modifying real Windows fonts).
+#![cfg(windows)]
 
 use cosmic_fonts_lib::fonts::{
     self, cache::Cache, changes, load_deactivated, reader, registry, save_recorded_windows_fonts,

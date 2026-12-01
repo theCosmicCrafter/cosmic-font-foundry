@@ -1337,17 +1337,38 @@ fn open_font_source_url(url: String) -> Result<(), String> {
 
 #[tauri::command]
 fn show_in_explorer(path: String) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
     let p = PathBuf::from(&path);
     let is_font = fonts::is_font_file(&p);
     if !is_font || !p.is_file() || path.contains('"') {
         return Err(format!("not a valid font file: {path}"));
     }
-    std::process::Command::new("explorer")
-        .raw_arg(format!("/select,\"{path}\""))
-        .spawn()
-        .map(|_| ())
-        .map_err(err)
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("explorer")
+            .raw_arg(format!("/select,\"{path}\""))
+            .spawn()
+            .map(|_| ())
+            .map_err(err)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg("-R")
+            .arg(&p)
+            .spawn()
+            .map(|_| ())
+            .map_err(err)
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        let dir = p.parent().unwrap_or(&p);
+        std::process::Command::new("xdg-open")
+            .arg(dir)
+            .spawn()
+            .map(|_| ())
+            .map_err(err)
+    }
 }
 
 // ---- Initialization & Boot ----
@@ -1377,6 +1398,7 @@ pub(crate) fn init_script(boot: &Value) -> String {
     )
 }
 
+#[cfg(windows)]
 fn windows_prefers_dark() -> bool {
     winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
         .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
@@ -1385,9 +1407,25 @@ fn windows_prefers_dark() -> bool {
         .unwrap_or(false)
 }
 
+#[cfg(not(windows))]
+fn windows_prefers_dark() -> bool {
+    false
+}
+
+#[cfg(windows)]
 fn windows_language() -> &'static str {
     let langid = unsafe { windows_sys::Win32::Globalization::GetUserDefaultUILanguage() };
     if langid & 0x3ff == 0x0a {
+        "es"
+    } else {
+        "en"
+    }
+}
+
+#[cfg(not(windows))]
+fn windows_language() -> &'static str {
+    let lang = std::env::var("LANG").unwrap_or_default().to_lowercase();
+    if lang.starts_with("es") {
         "es"
     } else {
         "en"
