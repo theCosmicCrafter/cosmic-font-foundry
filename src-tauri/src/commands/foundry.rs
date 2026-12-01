@@ -42,6 +42,17 @@ pub(crate) async fn foundry_compile_woff(ttf_bytes: Vec<u8>) -> Result<Vec<u8>, 
 }
 
 #[tauri::command]
+pub(crate) async fn foundry_compile_woff2(ttf_bytes: Vec<u8>) -> Result<Vec<u8>, String> {
+    bg(move || {
+        cosmic_foundry::compiler::compile_woff2(
+            &ttf_bytes,
+            cosmic_core::woff2::Woff2Quality::Static,
+        )
+    })
+    .await
+}
+
+#[tauri::command]
 pub(crate) async fn foundry_fork_font(
     path: String,
     new_family: Option<String>,
@@ -392,14 +403,24 @@ pub(crate) async fn foundry_subset_font(
         .file()
         .set_directory(&exports_dir)
         .set_file_name(&default_name)
-        .add_filter("Font File", &["ttf", "otf"])
+        .add_filter("Font File", &["ttf", "otf", "woff2"])
         .blocking_save_file()
     else {
         return Ok(None);
     };
     let dest = picked.into_path().map_err(err)?;
+    let as_woff2 = dest
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("woff2"));
     bg(move || {
-        let bytes = cosmic_foundry::compiler::subset_font(Path::new(&path), &text, &axes)?;
+        let bytes = cosmic_foundry::compiler::subset_font_with_options(
+            Path::new(&path),
+            &text,
+            &axes,
+            None,
+            as_woff2,
+        )?;
         fs::write(&dest, bytes).map_err(err)?;
         Ok(Some(dest.to_string_lossy().into_owned()))
     })

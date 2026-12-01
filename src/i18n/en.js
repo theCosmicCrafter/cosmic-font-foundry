@@ -644,6 +644,7 @@ export default {
   "cs.presetOldschool": "Retro terminal, CRT & fixed-width monospace classics.",
   "cs.presetIndestructible": "Geometric sans & high-contrast neo-grotesque revivals.",
   "cs.presetOpenFoundry": "Curated modern libre classics from Open Foundry & Uncut.",
+  "cs.presetCraftFonts": "Audited multi-script & presentation OFL fonts (Latin, CJK, Arabic, Indic, Hebrew).",
   "cs.presetHorror": "Spooky display, blackletter, gothic & Halloween poster fonts.",
   "cs.presetHandwriting": "Expressive brush, marker, calligraphy & handwritten scripts.",
   "cs.presetGeometric": "Clean geometric grotesques & contemporary UI sans families.",

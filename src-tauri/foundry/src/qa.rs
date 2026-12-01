@@ -285,6 +285,22 @@ pub fn audit_project(project: &FoundryProject) -> QaReport {
             });
         }
 
+        if glyph.codepoint > 0
+            && glyph.contours.is_empty()
+            && !char::from_u32(glyph.codepoint).is_some_and(char::is_whitespace)
+        {
+            issues.push(QaIssue {
+                code: "GLYPH_EMPTY_OUTLINE".to_string(),
+                severity: QaSeverity::Warn,
+                glyph_key: Some(key.clone()),
+                message: format!(
+                    "Glyph '{key}' (U+{:04X}) has no drawn contours",
+                    glyph.codepoint
+                ),
+                fixable: false,
+            });
+        }
+
         if !glyph.contours.is_empty() {
             if contour_has_wrong_winding(&glyph.contours) {
                 issues.push(QaIssue {

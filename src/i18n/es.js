@@ -644,6 +644,7 @@ export default {
   "cs.presetOldschool": "Clásicos monoespaciados de terminal retro y pantallas CRT.",
   "cs.presetIndestructible": "Clásicos geométricos y neogrotescos de alto contraste.",
   "cs.presetOpenFoundry": "Clásicos libres modernos de Open Foundry y Uncut.",
+  "cs.presetCraftFonts": "Fuentes OFL multi-escritura y presentación auditadas (latín, CJK, árabe, índico, hebreo).",
   "cs.presetHorror": "Fuentes góticas, blackletter, terror y carteles de Halloween.",
   "cs.presetHandwriting": "Escritura a mano, pincel, marcador y caligrafía expresiva.",
   "cs.presetGeometric": "Fuentes geométricas limpias y sans modernas para interfaces.",

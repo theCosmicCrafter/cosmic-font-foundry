@@ -1367,6 +1367,91 @@ fn resolve_preset_entries(
             PresetSpec::fontsource("DM Sans", "sans", "Colophon Foundry", 12, true, "dm-sans"),
             PresetSpec::fontsource("Manrope", "sans", "Mikhail Sharanda", 7, true, "manrope"),
         ],
+        "craft_fonts" => vec![
+            PresetSpec::fontsource("Inter", "sans", "Rasmus Andersson", 18, true, "inter"),
+            PresetSpec::fontsource("Carlito", "sans", "Crosextra", 4, false, "carlito"),
+            PresetSpec::fontsource("Caladea", "serif", "Crosextra", 4, false, "caladea"),
+            PresetSpec::fontsource(
+                "Liberation Sans",
+                "sans",
+                "Red Hat",
+                4,
+                false,
+                "liberation-sans",
+            ),
+            PresetSpec::fontsource(
+                "Liberation Serif",
+                "serif",
+                "Red Hat",
+                4,
+                false,
+                "liberation-serif",
+            ),
+            PresetSpec::fontsource(
+                "Liberation Mono",
+                "mono",
+                "Red Hat",
+                4,
+                false,
+                "liberation-mono",
+            ),
+            PresetSpec::fontsource(
+                "BIZ UDPGothic",
+                "sans",
+                "Morisawa",
+                2,
+                false,
+                "biz-udpgothic",
+            )
+            .with_variant("japanese", 400, &["Japanese", "Latin"]),
+            PresetSpec::fontsource(
+                "Shippori Mincho",
+                "serif",
+                "Fontdasu",
+                5,
+                false,
+                "shippori-mincho",
+            )
+            .with_variant("japanese", 400, &["Japanese", "Latin"]),
+            PresetSpec::fontsource("Nanum Gothic", "sans", "Sandoll", 3, false, "nanum-gothic")
+                .with_variant("korean", 400, &["Korean", "Latin"]),
+            PresetSpec::fontsource(
+                "Noto Sans Arabic",
+                "sans",
+                "Google",
+                9,
+                true,
+                "noto-sans-arabic",
+            )
+            .with_variant("arabic", 400, &["Arabic"]),
+            PresetSpec::fontsource(
+                "Noto Sans Devanagari",
+                "sans",
+                "Google",
+                9,
+                true,
+                "noto-sans-devanagari",
+            )
+            .with_variant("devanagari", 400, &["Devanagari"]),
+            PresetSpec::fontsource(
+                "Noto Sans Hebrew",
+                "sans",
+                "Google",
+                9,
+                true,
+                "noto-sans-hebrew",
+            )
+            .with_variant("hebrew", 400, &["Hebrew"]),
+            PresetSpec::fontsource(
+                "Noto Sans Thai",
+                "sans",
+                "Google",
+                9,
+                true,
+                "noto-sans-thai",
+            )
+            .with_variant("thai", 400, &["Thai"]),
+        ],
         "horror_display" => vec![
             PresetSpec::fontsource("Creepster", "display", "Sideshow", 1, false, "creepster"),
             PresetSpec::fontsource("Nosifer", "display", "Typomondo", 1, false, "nosifer"),
@@ -1681,6 +1766,7 @@ mod tests {
             "oldschool_pc",
             "indestructible",
             "open_foundry",
+            "craft_fonts",
             "horror_display",
             "handwriting_brush",
             "geometric_ui",

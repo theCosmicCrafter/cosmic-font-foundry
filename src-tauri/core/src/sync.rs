@@ -664,12 +664,25 @@ pub fn export_design_kit_zip(
             let Ok(bytes) = fs::read(src) else { continue };
             let archive_name = unique_archive_name(src, &mut used_names);
             let mut has_woff = false;
+            let mut has_woff2 = false;
             let raw_stem = Path::new(&archive_name)
                 .file_stem()
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "font".into());
             let lower_arc = archive_name.to_ascii_lowercase();
             if lower_arc.ends_with(".ttf") || lower_arc.ends_with(".otf") {
+                if let Ok(woff2_bytes) =
+                    crate::woff2::sfnt_to_woff2(&bytes, crate::woff2::Woff2Quality::Static)
+                {
+                    let woff2_name = format!("{raw_stem}.woff2");
+                    if used_names.insert(woff2_name.to_lowercase())
+                        && zip
+                            .add_file(&format!("fonts/{woff2_name}"), &woff2_bytes)
+                            .is_ok()
+                    {
+                        has_woff2 = true;
+                    }
+                }
                 if let Ok(woff_bytes) = crate::woff::sfnt_to_woff(&bytes) {
                     let woff_name = format!("{raw_stem}.woff");
                     if used_names.insert(woff_name.to_lowercase())
@@ -690,13 +703,17 @@ pub fn export_design_kit_zip(
             } else {
                 "truetype"
             };
-            let src_rule = if has_woff {
-                format!(
-                    "url(\"./fonts/{raw_stem}.woff\") format(\"woff\"),\n       url(\"./fonts/{archive_name}\") format(\"{fmt}\")"
-                )
-            } else {
-                format!("url(\"./fonts/{archive_name}\") format(\"{fmt}\")")
-            };
+            let mut sources = Vec::new();
+            if has_woff2 {
+                sources.push(format!(
+                    "url(\"./fonts/{raw_stem}.woff2\") format(\"woff2\")"
+                ));
+            }
+            if has_woff {
+                sources.push(format!("url(\"./fonts/{raw_stem}.woff\") format(\"woff\")"));
+            }
+            sources.push(format!("url(\"./fonts/{archive_name}\") format(\"{fmt}\")"));
+            let src_rule = sources.join(",\n       ");
             css.push_str(&format!(
                 "@font-face {{\n  font-family: \"{}\";\n  src: {};\n  font-weight: {};\n  font-style: {};\n  font-display: swap;\n}}\n\n",
                 fam.name,

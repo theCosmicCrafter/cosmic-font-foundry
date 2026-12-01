@@ -1453,6 +1453,7 @@ pub fn run() {
             commands::foundry::foundry_modular_to_project,
             commands::foundry::foundry_compile_project,
             commands::foundry::foundry_compile_woff,
+            commands::foundry::foundry_compile_woff2,
             commands::foundry::foundry_fork_font,
             commands::foundry::foundry_inspect_glyph,
             commands::foundry::foundry_import_svg_glyph,

@@ -646,6 +646,13 @@ pub fn compile_woff(ttf_bytes: &[u8]) -> Result<Vec<u8>, String> {
     cosmic_core::woff::sfnt_to_woff(ttf_bytes)
 }
 
+pub fn compile_woff2(
+    ttf_bytes: &[u8],
+    quality: cosmic_core::woff2::Woff2Quality,
+) -> Result<Vec<u8>, String> {
+    cosmic_core::woff2::sfnt_to_woff2(ttf_bytes, quality)
+}
+
 fn valid_norad_name(raw: &str, fallback: &str) -> Result<NoradName, String> {
     let sanitized: String = raw.chars().filter(|c| !c.is_control()).collect();
     if !sanitized.is_empty() {
@@ -1077,27 +1084,39 @@ pub fn import_ufo(src_dir: &Path) -> Result<FoundryProject, String> {
     })
 }
 
-/// Subsets a font file to only the glyphs required by `text` (plus `.notdef`),
-/// optionally instancing variable axes.
+/// Subsets a font file to only the glyphs required by `text` (expanded via
+/// NFKD shaping closure, plus `.notdef`), optionally instancing variable axes.
 pub fn subset_font(path: &Path, text: &str, axes: &[(String, f32)]) -> Result<Vec<u8>, String> {
+    subset_font_with_options(path, text, axes, None, false)
+}
+
+/// Subsets a font file with optional license-safe RFN renaming and WOFF2 output.
+pub fn subset_font_with_options(
+    path: &Path,
+    text: &str,
+    axes: &[(String, f32)],
+    naming: Option<&crate::subset_rename::SubsetNaming>,
+    as_woff2: bool,
+) -> Result<Vec<u8>, String> {
     let bytes =
         std::fs::read(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
     let font = skrifa::FontRef::from_index(&bytes, 0)
         .map_err(|e| format!("failed to parse font {}: {e}", path.display()))?;
 
+    let codepoints = crate::subset_closure::text_shaping_closure(text);
     let charmap = font.charmap();
     let mut remapper = subsetter::GlyphRemapper::new();
     remapper.remap(0);
-    for ch in text.chars() {
-        if let Some(gid) = charmap.map(ch as u32) {
+    for cp in codepoints {
+        if let Some(gid) = charmap.map(cp) {
             if let Ok(gid16) = u16::try_from(gid.to_u32()) {
                 remapper.remap(gid16);
             }
         }
     }
 
-    if axes.is_empty() {
-        subsetter::subset(&bytes, 0, &remapper).map_err(|e| format!("subsetter failed: {e:?}"))
+    let sfnt = if axes.is_empty() {
+        subsetter::subset(&bytes, 0, &remapper).map_err(|e| format!("subsetter failed: {e:?}"))?
     } else {
         let mut coords = Vec::with_capacity(axes.len());
         for (tag_str, val) in axes {
@@ -1106,6 +1125,18 @@ pub fn subset_font(path: &Path, text: &str, axes: &[(String, f32)]) -> Result<Ve
             coords.push((tag, *val));
         }
         subsetter::subset_with_variations(&bytes, 0, &coords, &remapper)
-            .map_err(|e| format!("subsetter variation instancing failed: {e:?}"))
+            .map_err(|e| format!("subsetter variation instancing failed: {e:?}"))?
+    };
+
+    let sfnt = if let Some(naming) = naming {
+        crate::subset_rename::rename_subset_sfnt(&sfnt, naming)?
+    } else {
+        sfnt
+    };
+
+    if as_woff2 {
+        cosmic_core::woff2::sfnt_to_woff2(&sfnt, cosmic_core::woff2::Woff2Quality::Static)
+    } else {
+        Ok(sfnt)
     }
 }

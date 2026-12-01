@@ -103,6 +103,13 @@ export const COMMUNITY_PRESETS = [
     descKey: "cs.presetOpenFoundry",
   },
   {
+    key: "craft_fonts",
+    url: "preset:craft_fonts",
+    name: "Craft Fonts Multi-Script OFL",
+    kind: "preset",
+    descKey: "cs.presetCraftFonts",
+  },
+  {
     key: "horror_display",
     url: "preset:horror_display",
     name: "Horror, Gothic & Halloween",

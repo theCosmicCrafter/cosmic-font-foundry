@@ -22,3 +22,46 @@ desktop.ini
 .claude/
 winget/manifests/
 CLAUDE.md
+
+# --- cascade-ops backup additions ---
+# auto-generated/augmented for GitHub backup — cascade-ops
+# secrets
+!.env.example
+*.key
+secrets.json
+credentials.json
+*.token
+# model weights (live on D:\models, never in git)
+*.safetensors
+*.gguf
+*.ckpt
+*.pt
+*.pth
+*.onnx
+models/
+checkpoints/
+weights/
+loras/
+unet/
+text_encoders/
+# regenerable
+__pycache__/
+*.pyc
+venv/
+.venv/
+env/
+build/
+outputs/
+output/
+renders/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.next/
+.turbo/
+.cache/
+# ide/os noise
+.history/
+.vs/
+nul

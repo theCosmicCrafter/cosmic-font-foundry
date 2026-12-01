@@ -6,3 +6,4 @@ pub mod reader;
 pub mod similarity;
 pub mod sync;
 pub mod woff;
+pub mod woff2;
