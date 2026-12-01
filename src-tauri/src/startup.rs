@@ -1,14 +1,15 @@
 //! Windows startup registration (`HKCU\...\Run`) so watched folders load at sign-in
 //! while starting minimized to the system tray (`--hidden`).
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(windows)]
+use std::path::PathBuf;
 #[cfg(windows)]
 use winreg::{
     enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WRITE},
     RegKey,
 };
 
-#[cfg(windows)]
 use crate::err;
 
 #[cfg(windows)]

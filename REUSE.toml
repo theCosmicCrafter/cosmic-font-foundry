@@ -8,6 +8,7 @@ path = [
   "src/**",
   "src-tauri/**",
   "public/**",
+  "docs/**",
   "winget/**",
   ".github/**",
   "*.md",

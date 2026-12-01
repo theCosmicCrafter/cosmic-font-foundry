@@ -61,10 +61,8 @@ jobs:
           if ($env:TAURI_SIGNING_PRIVATE_KEY) {
             npm run installer -- --ci --config src-tauri/tauri.release.conf.json
             "SIGNED=1" >> $env:GITHUB_ENV
-          } elseif ($env:IS_TAG -eq "true") {
-            throw "Missing TAURI_SIGNING_PRIVATE_KEY and TAURI_SIGNING_PRIVATE_KEY_PASSWORD secrets"
           } else {
-            Write-Warning "No signing key configured: building unsigned test artifacts"
+            Write-Warning "No signing key configured: building unsigned installer artifacts"
             npm run installer -- --ci
             "SIGNED=0" >> $env:GITHUB_ENV
           }

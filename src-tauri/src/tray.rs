@@ -2,11 +2,10 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::sync::Mutex;
+#[cfg(windows)]
 use std::{
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Mutex,
-    },
+    sync::atomic::{AtomicU64, Ordering},
     thread,
     time::Duration,
 };
@@ -164,6 +163,7 @@ fn open_menu(app: &AppHandle, cursor: PhysicalPosition<f64>) {
     watch_menu_dismiss(menu, (x, y, w, h));
 }
 
+#[cfg(windows)]
 static MENU_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(windows)]
