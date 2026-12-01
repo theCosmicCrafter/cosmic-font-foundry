@@ -2,29 +2,37 @@
 //! while starting minimized to the system tray (`--hidden`).
 
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use winreg::{
     enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WRITE},
     RegKey,
 };
 
+#[cfg(windows)]
 use crate::err;
 
+#[cfg(windows)]
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+#[cfg(windows)]
 const APPROVED_KEY: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
 /// Matches `productName` so the NSIS uninstaller cleans this value automatically.
+#[cfg(windows)]
 const VALUE_NAME: &str = "Cosmic Font Foundry";
 pub const HIDDEN_ARG: &str = "--hidden";
 const SHOW_ON_OPEN_MARKER: &str = "show-on-open";
 
+#[cfg(windows)]
 fn exe_path() -> Result<PathBuf, String> {
     std::env::current_exe().map_err(err)
 }
 
+#[cfg(windows)]
 fn startup_command(exe: &Path) -> String {
     format!("\"{}\" {HIDDEN_ARG}", exe.display())
 }
 
+#[cfg(windows)]
 fn is_disabled_in_task_manager(hkcu: &RegKey) -> bool {
     hkcu.open_subkey(APPROVED_KEY)
         .and_then(|k| k.get_raw_value(VALUE_NAME))
@@ -32,6 +40,7 @@ fn is_disabled_in_task_manager(hkcu: &RegKey) -> bool {
         .unwrap_or(false)
 }
 
+#[cfg(windows)]
 pub fn is_enabled() -> bool {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let Ok(val) = hkcu
@@ -46,6 +55,12 @@ pub fn is_enabled() -> bool {
         && !is_disabled_in_task_manager(&hkcu)
 }
 
+#[cfg(not(windows))]
+pub fn is_enabled() -> bool {
+    false
+}
+
+#[cfg(windows)]
 pub fn set_enabled(enable: bool) -> Result<(), String> {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     if enable {
@@ -67,6 +82,11 @@ pub fn set_enabled(enable: bool) -> Result<(), String> {
             let _ = k.delete_value(VALUE_NAME);
         }
     }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn set_enabled(_enable: bool) -> Result<(), String> {
     Ok(())
 }
 

@@ -15,6 +15,7 @@ use tauri::{
     AppHandle, Emitter, Manager, PhysicalPosition, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
     WindowEvent,
 };
+#[cfg(windows)]
 use windows_sys::Win32::{
     Foundation::POINT,
     UI::{
@@ -165,16 +166,19 @@ fn open_menu(app: &AppHandle, cursor: PhysicalPosition<f64>) {
 
 static MENU_SEQ: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(windows)]
 fn is_key_down(vk: u16) -> bool {
     (unsafe { GetAsyncKeyState(vk as i32) } as u16) & 0x8000 != 0
 }
 
+#[cfg(windows)]
 fn any_mouse_down() -> bool {
     [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON]
         .into_iter()
         .any(is_key_down)
 }
 
+#[cfg(windows)]
 fn watch_menu_dismiss(menu: WebviewWindow, (x, y, w, h): (f64, f64, f64, f64)) {
     let seq = MENU_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
     let prev_fg = unsafe { GetForegroundWindow() } as isize;
@@ -214,6 +218,9 @@ fn watch_menu_dismiss(menu: WebviewWindow, (x, y, w, h): (f64, f64, f64, f64)) {
         }
     });
 }
+
+#[cfg(not(windows))]
+fn watch_menu_dismiss(_menu: WebviewWindow, _bounds: (f64, f64, f64, f64)) {}
 
 pub fn show_main(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {

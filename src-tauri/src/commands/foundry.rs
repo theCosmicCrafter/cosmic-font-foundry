@@ -219,6 +219,20 @@ pub(crate) fn foundry_open_workspace_folder(
             .spawn()
             .map_err(err)?;
     }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&target)
+            .spawn()
+            .map_err(err)?;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&target)
+            .spawn()
+            .map_err(err)?;
+    }
     Ok(target_str)
 }
 

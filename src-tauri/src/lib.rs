@@ -6,6 +6,10 @@ mod google;
 mod startup;
 mod tray;
 pub mod vault;
+#[cfg(windows)]
+pub mod win;
+#[cfg(not(windows))]
+#[path = "win_unix.rs"]
 pub mod win;
 
 pub(crate) use commands::ai::{

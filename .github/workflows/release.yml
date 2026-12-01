@@ -108,22 +108,124 @@ jobs:
           Pop-Location
           Get-Content out/SHA256SUMS.txt
 
-      - name: Upload workflow artifacts
-        if: github.ref_type != 'tag'
+      - name: Upload Windows artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: cosmic-font-foundry-${{ env.VERSION }}-${{ github.sha }}
+          name: release-windows
           path: out/*.*
           if-no-files-found: error
 
-      - name: Create draft release
-        if: github.ref_type == 'tag'
-        shell: pwsh
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+
+      - name: Install npm dependencies & test
         run: |
-          $notesFile = ".github/releases/$env:TAG.md"
-          $body = if (Test-Path $notesFile) { (Get-Content $notesFile -Raw).TrimEnd() } else { "Release $env:TAG" }
-          $fence = [string][char]96 * 3
-          $body += "`n`n### SHA-256`n$fence`n" + ((Get-Content out/SHA256SUMS.txt) -join "`n") + "`n$fence`n"
-          $body | Set-Content notes.md -Encoding utf8
-          $files = @(Get-ChildItem out -File | ForEach-Object FullName)
-          gh release create $env:TAG --draft --verify-tag --title "Cosmic Font Foundry $env:TAG" --notes-file notes.md @files
+          npm ci
+          cargo test --manifest-path src-tauri/Cargo.toml --workspace --locked
+
+      - name: Build macOS DMG
+        run: npm run tauri -- build --ci --bundles dmg
+
+      - name: Stage macOS artifacts
+        run: |
+          mkdir -p out
+          cp src-tauri/target/release/bundle/dmg/*.dmg out/
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-macos
+          path: out/*.*
+          if-no-files-found: error
+
+  linux:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Linux Tauri system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+
+      - name: Install npm dependencies & test
+        run: |
+          npm ci
+          cargo test --manifest-path src-tauri/Cargo.toml --workspace --locked
+
+      - name: Build Linux AppImage & DEB
+        run: npm run tauri -- build --ci --bundles deb,appimage
+
+      - name: Stage Linux artifacts
+        run: |
+          mkdir -p out
+          cp src-tauri/target/release/bundle/deb/*.deb out/
+          cp src-tauri/target/release/bundle/appimage/*.AppImage out/
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-linux
+          path: out/*.*
+          if-no-files-found: error
+
+  publish:
+    needs: [windows, macos, linux]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist-artifacts
+          merge-multiple: true
+
+      - name: Create combined draft release
+        run: |
+          cd dist-artifacts
+          sha256sum *.exe *.zip *.dmg *.deb *.AppImage 2>/dev/null | sort -k2 > SHA256SUMS.txt || true
+          cd ..
+          NOTES_FILE=".github/releases/${TAG}.md"
+          if [ -f "$NOTES_FILE" ]; then
+            BODY="$(cat "$NOTES_FILE")"
+          else
+            BODY="Release ${TAG}"
+          fi
+          {
+            printf '%s\n\n### SHA-256\n```\n' "$BODY"
+            cat dist-artifacts/SHA256SUMS.txt
+            printf '```\n'
+          } > notes.md
+          gh release create "$TAG" --draft --verify-tag --title "Cosmic Font Foundry $TAG" --notes-file notes.md dist-artifacts/*

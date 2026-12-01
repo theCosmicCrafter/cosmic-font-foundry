@@ -35,6 +35,7 @@ pub struct Environment {
 }
 
 impl Environment {
+    #[cfg(windows)]
     pub fn real(data_dir: PathBuf) -> Self {
         use windows_sys::Win32::UI::Shell::{FOLDERID_Fonts, FOLDERID_LocalAppData};
         let system_fonts = crate::win::known_folder(&FOLDERID_Fonts).unwrap_or_else(|| {
@@ -55,6 +56,31 @@ impl Environment {
             touch_windows: true,
             is_windows_owned: windows_owner_check,
             app_bundled_fonts: office_bundled_fonts(),
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub fn real(data_dir: PathBuf) -> Self {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_default();
+        #[cfg(target_os = "macos")]
+        let (system_fonts, user_fonts) =
+            (PathBuf::from("/Library/Fonts"), home.join("Library/Fonts"));
+        #[cfg(not(target_os = "macos"))]
+        let (system_fonts, user_fonts) = (
+            PathBuf::from("/usr/share/fonts"),
+            home.join(".local/share/fonts"),
+        );
+        Environment {
+            system_fonts,
+            user_fonts,
+            system_key: String::new(),
+            user_key: String::new(),
+            data_dir,
+            touch_windows: true,
+            is_windows_owned: windows_owner_check,
+            app_bundled_fonts: HashSet::new(),
         }
     }
 
@@ -120,6 +146,7 @@ pub fn save_recorded_windows_fonts(env: &Environment, set: &HashSet<String>) -> 
     write_json(&env.data_dir.join("windows-fonts.json"), set)
 }
 
+#[cfg(windows)]
 fn office_bundled_fonts() -> HashSet<String> {
     use windows_sys::Win32::UI::Shell::{FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86};
     let mut set = HashSet::new();

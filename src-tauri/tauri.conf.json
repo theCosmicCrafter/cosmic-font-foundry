@@ -22,7 +22,10 @@
   "bundle": {
     "active": true,
     "targets": [
-      "nsis"
+      "nsis",
+      "dmg",
+      "appimage",
+      "deb"
     ],
     "publisher": "Cosmic Font Foundry",
     "homepage": "https://github.com/theCosmicCrafter/cosmic-font-foundry",
