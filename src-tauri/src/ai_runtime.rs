@@ -23,13 +23,34 @@ use tauri::{AppHandle, Emitter};
 
 pub const BUILTIN_PORT: u16 = 17421;
 pub const BUILTIN_ENDPOINT: &str = "http://127.0.0.1:17421";
+pub const LLAMA_SWAP_DEFAULT_ENDPOINT: &str = "http://127.0.0.1:8082";
 pub const VECGLYPHER_GGUF_FILENAME: &str = "vecglypher-27b-it-q4_k_m.gguf";
 pub const VECGLYPHER_HF_GGUF_URL: &str = "https://huggingface.co/wahidmounir/VecGlypher-27b-it-Q4_K_M-GGUF/resolve/main/vecglypher-27b-it-q4_k_m.gguf";
+pub const UNLIMITED_SVG_Q8_FILENAME: &str = "Unlimited-SVG-Q8_0.gguf";
+pub const UNLIMITED_SVG_Q8_SHA256: &str =
+    "40cfb593f24120df607fb2344fae1d12c22209d9aa706ad4db56c9ddd2c3c99d";
+pub const UNLIMITED_SVG_Q8_URL: &str =
+    "https://huggingface.co/Nairod785/Unlimited-SVG-GGUF/resolve/main/Unlimited-SVG-Q8_0.gguf";
+pub const UNLIMITED_SVG_Q4_FILENAME: &str = "Unlimited-SVG-Q4_K_M.gguf";
+pub const UNLIMITED_SVG_Q4_SHA256: &str =
+    "fa2dd9aec897b611ec4cfc68e2d23c52fddeeb236b90bf1e497b1bc419bffad5";
+pub const UNLIMITED_SVG_Q4_URL: &str =
+    "https://huggingface.co/Nairod785/Unlimited-SVG-GGUF/resolve/main/Unlimited-SVG-Q4_K_M.gguf";
+pub const UNLIMITED_SVG_MMPROJ_FILENAME: &str = "mmproj-Unlimited-SVG-BF16.gguf";
+pub const UNLIMITED_SVG_MMPROJ_SHA256: &str =
+    "a75fccc2c7f877e69dd0f7a6d1f00f12ad93a703aa5302f2db569b2891ac3dea";
+pub const UNLIMITED_SVG_MMPROJ_URL: &str =
+    "https://huggingface.co/Nairod785/Unlimited-SVG-GGUF/resolve/main/mmproj-Unlimited-SVG-BF16.gguf";
+pub const LIMN_ENGINE_RELEASE_TAG: &str = "limn-engine-43ca4dc";
+const LIMN_ENGINE_RELEASES_API: &str =
+    "https://api.github.com/repos/NairoDorian/llama.cpp/releases/tags/limn-engine-43ca4dc";
 const LLAMA_CPP_RELEASES_API: &str =
     "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=5";
 const MIN_VALID_GGUF_BYTES: u64 = 1_000_000_000; // >1 GB sanity floor for 27B Q4_K_M
 const MIN_CUSTOM_GGUF_BYTES: u64 = 100_000_000; // >100 MB sanity floor for user-supplied GGUFs
 const APPROX_GGUF_DOWNLOAD_BYTES: u64 = 17_800_000_000; // ~16.58 GiB
+const APPROX_SVG_Q8_DOWNLOAD_BYTES: u64 = 4_300_000_000; // ~4.0 GiB (Q8_0 + mmproj)
+const APPROX_SVG_Q4_DOWNLOAD_BYTES: u64 = 3_050_000_000; // ~2.8 GiB (Q4_K_M + mmproj)
 const DISK_HEADROOM_BYTES: u64 = 512 * 1024 * 1024;
 const AI_CONFIG_FILE: &str = "ai-config.json";
 const DEFAULT_IDLE_SLEEP_SECS: u32 = 900;
@@ -45,6 +66,18 @@ fn default_idle_sleep_secs() -> u32 {
     DEFAULT_IDLE_SLEEP_SECS
 }
 
+fn default_svg_quant() -> String {
+    "auto".into()
+}
+
+pub fn normalize_svg_quant(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "q8_0" | "q8" => "q8_0".into(),
+        "q4_k_m" | "q4" => "q4_k_m".into(),
+        _ => "auto".into(),
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct AiRuntimeConfig {
     #[serde(default = "default_compute_mode")]
@@ -57,6 +90,16 @@ pub struct AiRuntimeConfig {
     pub custom_engine_path: Option<String>,
     #[serde(default = "default_idle_sleep_secs")]
     pub idle_sleep_secs: u32,
+    #[serde(default)]
+    pub svg_endpoint: Option<String>,
+    #[serde(default = "default_svg_quant")]
+    pub svg_quant: String,
+    #[serde(default)]
+    pub custom_svg_gguf_path: Option<String>,
+    #[serde(default)]
+    pub custom_svg_mmproj_path: Option<String>,
+    #[serde(default)]
+    pub custom_svg_engine_path: Option<String>,
 }
 
 impl Default for AiRuntimeConfig {
@@ -67,6 +110,11 @@ impl Default for AiRuntimeConfig {
             custom_gguf_path: None,
             custom_engine_path: None,
             idle_sleep_secs: DEFAULT_IDLE_SLEEP_SECS,
+            svg_endpoint: None,
+            svg_quant: default_svg_quant(),
+            custom_svg_gguf_path: None,
+            custom_svg_mmproj_path: None,
+            custom_svg_engine_path: None,
         }
     }
 }
@@ -128,8 +176,33 @@ pub struct LaunchAttempt {
     pub label: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActiveRuntimeRole {
+    None,
+    VecGlypher,
+    UnlimitedSvg,
+}
+
 static CLI_CAPS_CACHE: OnceLock<Mutex<HashMap<PathBuf, ServerCliCaps>>> = OnceLock::new();
 static ACTIVE_TIER_LABEL: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+static ACTIVE_RUNTIME_ROLE: OnceLock<Mutex<ActiveRuntimeRole>> = OnceLock::new();
+
+pub fn get_active_runtime_role() -> ActiveRuntimeRole {
+    ACTIVE_RUNTIME_ROLE
+        .get_or_init(|| Mutex::new(ActiveRuntimeRole::None))
+        .lock()
+        .map(|g| *g)
+        .unwrap_or(ActiveRuntimeRole::None)
+}
+
+fn set_active_runtime_role(role: ActiveRuntimeRole) {
+    if let Ok(mut g) = ACTIVE_RUNTIME_ROLE
+        .get_or_init(|| Mutex::new(ActiveRuntimeRole::None))
+        .lock()
+    {
+        *g = role;
+    }
+}
 
 pub fn get_active_tier_label() -> Option<String> {
     ACTIVE_TIER_LABEL
@@ -157,42 +230,38 @@ pub fn config_path(data_dir: &Path) -> PathBuf {
     data_dir.join(AI_CONFIG_FILE)
 }
 
+fn clean_opt(opt: Option<String>) -> Option<String> {
+    opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
 pub fn load_config(data_dir: &Path) -> AiRuntimeConfig {
     let mut cfg = fs::read_to_string(config_path(data_dir))
         .ok()
         .and_then(|s| serde_json::from_str::<AiRuntimeConfig>(&s).ok())
         .unwrap_or_default();
     cfg.compute_mode = normalize_compute_mode(&cfg.compute_mode);
-    cfg.storage_dir = cfg
-        .storage_dir
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    cfg.custom_gguf_path = cfg
-        .custom_gguf_path
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    cfg.custom_engine_path = cfg
-        .custom_engine_path
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+    cfg.storage_dir = clean_opt(cfg.storage_dir);
+    cfg.custom_gguf_path = clean_opt(cfg.custom_gguf_path);
+    cfg.custom_engine_path = clean_opt(cfg.custom_engine_path);
+    cfg.svg_endpoint = clean_opt(cfg.svg_endpoint);
+    cfg.svg_quant = normalize_svg_quant(&cfg.svg_quant);
+    cfg.custom_svg_gguf_path = clean_opt(cfg.custom_svg_gguf_path);
+    cfg.custom_svg_mmproj_path = clean_opt(cfg.custom_svg_mmproj_path);
+    cfg.custom_svg_engine_path = clean_opt(cfg.custom_svg_engine_path);
     cfg
 }
 
 pub fn save_config(data_dir: &Path, cfg: &AiRuntimeConfig) -> Result<(), String> {
     let mut clean = cfg.clone();
     clean.compute_mode = normalize_compute_mode(&clean.compute_mode);
-    clean.storage_dir = clean
-        .storage_dir
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    clean.custom_gguf_path = clean
-        .custom_gguf_path
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    clean.custom_engine_path = clean
-        .custom_engine_path
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+    clean.storage_dir = clean_opt(clean.storage_dir);
+    clean.custom_gguf_path = clean_opt(clean.custom_gguf_path);
+    clean.custom_engine_path = clean_opt(clean.custom_engine_path);
+    clean.svg_endpoint = clean_opt(clean.svg_endpoint);
+    clean.svg_quant = normalize_svg_quant(&clean.svg_quant);
+    clean.custom_svg_gguf_path = clean_opt(clean.custom_svg_gguf_path);
+    clean.custom_svg_mmproj_path = clean_opt(clean.custom_svg_mmproj_path);
+    clean.custom_svg_engine_path = clean_opt(clean.custom_svg_engine_path);
     write_json_atomic(&config_path(data_dir), &clean)
 }
 
@@ -613,6 +682,7 @@ pub fn inspect_hardware(target_dir: &Path) -> HardwareProbe {
 
 pub fn kill_managed_server(slot: &Mutex<Option<Child>>) {
     set_active_tier_label(None);
+    set_active_runtime_role(ActiveRuntimeRole::None);
     if let Ok(mut guard) = slot.lock() {
         if let Some(mut child) = guard.take() {
             let _ = child.kill();
@@ -1511,8 +1581,12 @@ pub async fn ensure_builtin_server_running(
     llama_child: &Mutex<Option<Child>>,
     app: Option<&AppHandle>,
 ) -> Result<(), String> {
-    if builtin_server_healthy().await {
+    if builtin_server_healthy().await && get_active_runtime_role() == ActiveRuntimeRole::VecGlypher
+    {
         return Ok(());
+    }
+    if get_active_runtime_role() != ActiveRuntimeRole::VecGlypher {
+        kill_managed_server(llama_child);
     }
 
     let cfg = load_config(data_dir);
@@ -1566,6 +1640,7 @@ pub async fn ensure_builtin_server_running(
 
         match wait_for_server_ready(llama_child).await {
             Ok(()) => {
+                set_active_runtime_role(ActiveRuntimeRole::VecGlypher);
                 set_active_tier_label(Some(format!("{backend_label} · {}", attempt.label)));
                 return Ok(());
             }
@@ -1590,6 +1665,573 @@ pub async fn ensure_builtin_server_running(
         attempt_errors.len(),
         attempt_errors.join(" || ")
     ))
+}
+
+// ---------------------------------------------------------------------------
+// Unlimited-SVG (`limn-engine` + `Nairod785/Unlimited-SVG-GGUF`) runtime
+// ---------------------------------------------------------------------------
+
+pub fn svg_runtime_dir(data_dir: &Path) -> PathBuf {
+    runtime_dir(data_dir).join("limn-engine")
+}
+
+pub fn resolve_svg_quant_choice(
+    requested: &str,
+    nvidia: Option<&NvidiaGpuTelemetry>,
+    data_dir: &Path,
+    cfg: &AiRuntimeConfig,
+) -> &'static str {
+    match normalize_svg_quant(requested).as_str() {
+        "q8_0" => "q8_0",
+        "q4_k_m" => "q4_k_m",
+        _ => {
+            if let Some((q8_path, _)) =
+                find_existing_svg_pair(data_dir, cfg, UNLIMITED_SVG_Q8_FILENAME)
+            {
+                if q8_path.is_file() {
+                    return "q8_0";
+                }
+            }
+            if nvidia.is_some_and(|n| n.free_mib >= 7_200 || n.total_mib >= 12_000) {
+                "q8_0"
+            } else {
+                "q4_k_m"
+            }
+        }
+    }
+}
+
+fn svg_weight_spec(quant: &str) -> (&'static str, &'static str, &'static str, u64) {
+    if quant == "q4_k_m" {
+        (
+            UNLIMITED_SVG_Q4_FILENAME,
+            UNLIMITED_SVG_Q4_URL,
+            UNLIMITED_SVG_Q4_SHA256,
+            APPROX_SVG_Q4_DOWNLOAD_BYTES,
+        )
+    } else {
+        (
+            UNLIMITED_SVG_Q8_FILENAME,
+            UNLIMITED_SVG_Q8_URL,
+            UNLIMITED_SVG_Q8_SHA256,
+            APPROX_SVG_Q8_DOWNLOAD_BYTES,
+        )
+    }
+}
+
+fn svg_model_candidate_dirs(data_dir: &Path, cfg: &AiRuntimeConfig) -> Vec<PathBuf> {
+    let mut dirs = vec![effective_models_dir(data_dir, cfg).join("unlimited-svg")];
+    #[cfg(target_os = "windows")]
+    {
+        let shared = PathBuf::from(r"D:\models\unlimited-svg");
+        if !dirs.contains(&shared) {
+            dirs.push(shared);
+        }
+    }
+    dirs
+}
+
+fn find_existing_svg_pair(
+    data_dir: &Path,
+    cfg: &AiRuntimeConfig,
+    gguf_name: &str,
+) -> Option<(PathBuf, PathBuf)> {
+    for dir in svg_model_candidate_dirs(data_dir, cfg) {
+        let gguf = dir.join(gguf_name);
+        let mmproj = dir.join(UNLIMITED_SVG_MMPROJ_FILENAME);
+        if is_valid_gguf_file(&gguf, MIN_VALID_GGUF_BYTES)
+            && is_valid_gguf_file(&mmproj, MIN_CUSTOM_GGUF_BYTES)
+        {
+            return Some((gguf, mmproj));
+        }
+    }
+    None
+}
+
+pub fn resolve_svg_model_paths(
+    data_dir: &Path,
+    cfg: &AiRuntimeConfig,
+    nvidia: Option<&NvidiaGpuTelemetry>,
+) -> (PathBuf, PathBuf, &'static str) {
+    if let (Some(g), Some(m)) = (
+        cfg.custom_svg_gguf_path.as_deref(),
+        cfg.custom_svg_mmproj_path.as_deref(),
+    ) {
+        let quant = if g.to_ascii_lowercase().contains("q4") {
+            "q4_k_m"
+        } else {
+            "q8_0"
+        };
+        return (PathBuf::from(g), PathBuf::from(m), quant);
+    }
+
+    let preferred = resolve_svg_quant_choice(&cfg.svg_quant, nvidia, data_dir, cfg);
+    let preferred_name = svg_weight_spec(preferred).0;
+    if let Some((gguf, mmproj)) = find_existing_svg_pair(data_dir, cfg, preferred_name) {
+        return (gguf, mmproj, preferred);
+    }
+
+    if cfg.svg_quant == "auto" {
+        let alt = if preferred == "q8_0" {
+            "q4_k_m"
+        } else {
+            "q8_0"
+        };
+        if let Some((gguf, mmproj)) = find_existing_svg_pair(data_dir, cfg, svg_weight_spec(alt).0)
+        {
+            return (gguf, mmproj, alt);
+        }
+    }
+
+    let target_dir = effective_models_dir(data_dir, cfg).join("unlimited-svg");
+    (
+        target_dir.join(preferred_name),
+        target_dir.join(UNLIMITED_SVG_MMPROJ_FILENAME),
+        preferred,
+    )
+}
+
+pub fn resolve_svg_engine_exe(data_dir: &Path, cfg: &AiRuntimeConfig) -> Option<PathBuf> {
+    if let Some(custom) = cfg.custom_svg_engine_path.as_deref().map(PathBuf::from) {
+        if custom.is_file() {
+            return Some(custom);
+        }
+    }
+    let managed = svg_runtime_dir(data_dir).join("llama-server.exe");
+    if managed.is_file() {
+        return Some(managed);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let mut system_candidates = vec![PathBuf::from(
+            r"C:\tools\llama-limn-43ca4dc\llama-server.exe",
+        )];
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            system_candidates.push(
+                PathBuf::from(profile)
+                    .join("tools")
+                    .join("llama-limn-43ca4dc")
+                    .join("llama-server.exe"),
+            );
+        }
+        for path in system_candidates {
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+pub fn has_svg_engine(data_dir: &Path, cfg: &AiRuntimeConfig) -> bool {
+    resolve_svg_engine_exe(data_dir, cfg).is_some()
+}
+
+pub fn has_svg_models(
+    data_dir: &Path,
+    cfg: &AiRuntimeConfig,
+    nvidia: Option<&NvidiaGpuTelemetry>,
+) -> bool {
+    let (gguf, mmproj, _) = resolve_svg_model_paths(data_dir, cfg, nvidia);
+    is_valid_gguf_file(&gguf, MIN_VALID_GGUF_BYTES)
+        && is_valid_gguf_file(&mmproj, MIN_CUSTOM_GGUF_BYTES)
+}
+
+pub async fn probe_llama_swap_svg(endpoint: &str) -> bool {
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()
+    else {
+        return false;
+    };
+    let url = format!("{}/v1/models", endpoint.trim_end_matches('/'));
+    let Ok(resp) = client.get(&url).send().await else {
+        return false;
+    };
+    if !resp.status().is_success() {
+        return false;
+    }
+    let Ok(json) = resp.json::<Value>().await else {
+        return false;
+    };
+    json["data"].as_array().is_some_and(|arr| {
+        arr.iter().any(|item| {
+            item["id"]
+                .as_str()
+                .is_some_and(|id| id.eq_ignore_ascii_case("unlimited-svg"))
+        })
+    })
+}
+
+fn detect_nvidia_compute_family() -> &'static str {
+    let mut cmd = Command::new("nvidia-smi");
+    cmd.args(["--query-gpu=compute_cap", "--format=csv,noheader"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let Ok(out) = cmd.output() else {
+        return "ampere";
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let Some(first) = text.lines().next().map(str::trim) else {
+        return "ampere";
+    };
+    let Some((maj_s, min_s)) = first.split_once('.') else {
+        return "ampere";
+    };
+    let maj = maj_s.parse::<u32>().unwrap_or(8);
+    let min = min_s.parse::<u32>().unwrap_or(0);
+    match (maj, min) {
+        (12, _) => "blackwell",
+        (8, 9) | (9, 0) => "ada-hopper",
+        (8, _) => "ampere",
+        _ => "turing",
+    }
+}
+
+async fn resolve_limn_engine_win_assets(
+    client: &reqwest::Client,
+    nvidia: Option<&NvidiaGpuTelemetry>,
+) -> Result<Vec<(String, String, Option<String>)>, String> {
+    let resp = client
+        .get(LIMN_ENGINE_RELEASES_API)
+        .header("User-Agent", "Cosmic-Font-Foundry")
+        .send()
+        .await
+        .map_err(|e| format!("Failed to query limn-engine release: {e}"))?;
+
+    if !resp.status().is_success() {
+        return Err(format!(
+            "GitHub release API returned HTTP {} for {LIMN_ENGINE_RELEASE_TAG}",
+            resp.status()
+        ));
+    }
+
+    let rel: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Invalid limn-engine release JSON: {e}"))?;
+    let assets = rel["assets"]
+        .as_array()
+        .ok_or_else(|| "Unexpected limn-engine release asset list".to_string())?;
+
+    let cuda_ver = if nvidia.is_some_and(|n| n.driver_major == 0 || n.driver_major >= 570) {
+        "13.5"
+    } else {
+        "12.9"
+    };
+    let family = detect_nvidia_compute_family();
+    let bin_name =
+        format!("llama-{LIMN_ENGINE_RELEASE_TAG}-bin-win-cuda-{cuda_ver}-{family}-x64.zip");
+    let rt_name = format!("cudart-llama-bin-win-cuda-{cuda_ver}-x64.zip");
+
+    let find_asset = |wanted: &str| -> Option<(String, String, Option<String>)> {
+        let main = assets.iter().find(|a| a["name"].as_str() == Some(wanted))?;
+        let url = main["browser_download_url"].as_str()?.to_string();
+        let sha_name = format!("{wanted}.sha256");
+        let sha_url = assets
+            .iter()
+            .find(|a| a["name"].as_str() == Some(sha_name.as_str()))
+            .and_then(|a| a["browser_download_url"].as_str())
+            .map(str::to_string);
+        Some((wanted.to_string(), url, sha_url))
+    };
+
+    let bin = find_asset(&bin_name).ok_or_else(|| {
+        format!("Could not find {bin_name} in {LIMN_ENGINE_RELEASE_TAG} release assets")
+    })?;
+    let rt = find_asset(&rt_name).ok_or_else(|| {
+        format!("Could not find {rt_name} in {LIMN_ENGINE_RELEASE_TAG} release assets")
+    })?;
+    Ok(vec![bin, rt])
+}
+
+async fn verify_sha256_file(path: &Path, expected_hex: &str, label: &str) -> Result<(), String> {
+    let p = path.to_path_buf();
+    let expected = expected_hex.trim().to_ascii_lowercase();
+    let actual = tauri::async_runtime::spawn_blocking(move || cosmic_core::reader::sha256_file(&p))
+        .await
+        .map_err(|e| format!("SHA-256 task failed: {e}"))??;
+    if !actual.eq_ignore_ascii_case(&expected) {
+        return Err(format!(
+            "SHA-256 verification failed for {label}: expected {expected}, got {actual}"
+        ));
+    }
+    Ok(())
+}
+
+/// Download and SHA-256-verify the `limn-engine` binary and `Unlimited-SVG` GGUF + mmproj.
+pub async fn provision_svg_assets(
+    data_dir: &Path,
+    app: Option<&AppHandle>,
+    cancel_flag: Option<&AtomicBool>,
+) -> Result<(PathBuf, PathBuf, String), String> {
+    if let Some(flag) = cancel_flag {
+        flag.store(false, Ordering::SeqCst);
+    }
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(7200))
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let cfg = load_config(data_dir);
+    let nv = detect_nvidia_gpu();
+
+    // Step 1: Ensure limn-engine (with #33456 2048x2048 untiled DeepEncoder fix) is available.
+    if !has_svg_engine(data_dir, &cfg) {
+        emit_progress(
+            app,
+            "Step 1/3: Locating limn-engine (2048px llama-server)…",
+            0,
+            0,
+            1.0,
+            false,
+            None,
+        );
+        let assets = resolve_limn_engine_win_assets(&client, nv.as_ref()).await?;
+        let rdir = svg_runtime_dir(data_dir);
+        let total_zips = assets.len();
+        for (idx, (asset_name, zip_url, sha_url)) in assets.into_iter().enumerate() {
+            let zip_dest = rdir.join(&asset_name);
+            download_streaming_file(
+                &client,
+                &zip_url,
+                &zip_dest,
+                &format!(
+                    "Step 1/3: Downloading limn-engine ({}/{}: {asset_name})…",
+                    idx + 1,
+                    total_zips
+                ),
+                false,
+                app,
+                cancel_flag,
+            )
+            .await?;
+
+            if let Some(s_url) = sha_url {
+                if let Ok(resp) = client
+                    .get(&s_url)
+                    .header("User-Agent", "Cosmic-Font-Foundry")
+                    .send()
+                    .await
+                {
+                    if let Ok(txt) = resp.text().await {
+                        if let Some(expected) = txt.split_whitespace().next() {
+                            verify_sha256_file(&zip_dest, expected, &asset_name).await?;
+                        }
+                    }
+                }
+            }
+
+            emit_progress(
+                app,
+                format!(
+                    "Step 1/3: Extracting ({}/{}) {asset_name}…",
+                    idx + 1,
+                    total_zips
+                ),
+                0,
+                0,
+                99.0,
+                false,
+                None,
+            );
+            extract_zip_to_dir(&zip_dest, &rdir)?;
+            let _ = fs::remove_file(&zip_dest);
+        }
+
+        if !has_svg_engine(data_dir, &cfg) {
+            return Err(format!(
+                "Extracted limn-engine archive but llama-server.exe was not found in {}",
+                rdir.display()
+            ));
+        }
+    }
+
+    // Step 2: Download Unlimited-SVG GGUF + mmproj-BF16 with resumable streaming & SHA-256 verify.
+    let (gguf_dest, mmproj_dest, quant) = resolve_svg_model_paths(data_dir, &cfg, nv.as_ref());
+    let (gguf_name, gguf_url, gguf_sha, approx_total) = svg_weight_spec(quant);
+
+    let need_gguf = !is_valid_gguf_file(&gguf_dest, MIN_VALID_GGUF_BYTES);
+    let need_mmproj = !is_valid_gguf_file(&mmproj_dest, MIN_CUSTOM_GGUF_BYTES);
+
+    if need_gguf || need_mmproj {
+        let target_dir = gguf_dest.parent().unwrap_or(data_dir);
+        let hw = inspect_hardware(target_dir);
+        let needed = approx_total.saturating_add(DISK_HEADROOM_BYTES);
+        if hw.disk_free_bytes > 0 && hw.disk_free_bytes < needed {
+            return Err(format!(
+                "Not enough free disk space in {}: {:.1} GB free, {:.1} GB required for Unlimited-SVG ({quant}).",
+                target_dir.display(),
+                hw.disk_free_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                needed as f64 / (1024.0 * 1024.0 * 1024.0),
+            ));
+        }
+    }
+
+    if need_mmproj {
+        download_streaming_file(
+            &client,
+            UNLIMITED_SVG_MMPROJ_URL,
+            &mmproj_dest,
+            "Step 2/3: Downloading Unlimited-SVG vision projector (868 MB)…",
+            true,
+            app,
+            cancel_flag,
+        )
+        .await?;
+        emit_progress(
+            app,
+            "Step 2/3: Verifying vision projector SHA-256…",
+            0,
+            0,
+            99.0,
+            false,
+            None,
+        );
+        verify_sha256_file(
+            &mmproj_dest,
+            UNLIMITED_SVG_MMPROJ_SHA256,
+            UNLIMITED_SVG_MMPROJ_FILENAME,
+        )
+        .await?;
+    }
+
+    if need_gguf {
+        download_streaming_file(
+            &client,
+            gguf_url,
+            &gguf_dest,
+            &format!("Step 2/3: Downloading {gguf_name}…"),
+            true,
+            app,
+            cancel_flag,
+        )
+        .await?;
+        emit_progress(
+            app,
+            format!("Step 2/3: Verifying {gguf_name} SHA-256…"),
+            0,
+            0,
+            99.0,
+            false,
+            None,
+        );
+        verify_sha256_file(&gguf_dest, gguf_sha, gguf_name).await?;
+    }
+
+    emit_progress(
+        app,
+        format!("Unlimited-SVG ({quant}) & limn-engine ready!"),
+        1,
+        1,
+        100.0,
+        true,
+        None,
+    );
+
+    Ok((gguf_dest, mmproj_dest, quant.to_string()))
+}
+
+/// Ensure the built-in `limn-engine` `llama-server.exe` is serving Unlimited-SVG on `127.0.0.1:17421`.
+/// Mutually evicts `VecGlypher` if currently occupying VRAM.
+pub async fn ensure_svg_server_running(
+    data_dir: &Path,
+    llama_child: &Mutex<Option<Child>>,
+    app: Option<&AppHandle>,
+) -> Result<(), String> {
+    if builtin_server_healthy().await
+        && get_active_runtime_role() == ActiveRuntimeRole::UnlimitedSvg
+    {
+        return Ok(());
+    }
+
+    let cfg = load_config(data_dir);
+    let nv = detect_nvidia_gpu();
+    let exe = resolve_svg_engine_exe(data_dir, &cfg).ok_or_else(|| {
+        "Unlimited-SVG limn-engine is not installed yet. Click Download Model first.".to_string()
+    })?;
+    if !has_svg_models(data_dir, &cfg, nv.as_ref()) {
+        return Err(
+            "Unlimited-SVG GGUF weights are not downloaded yet. Click Download Model first.".into(),
+        );
+    }
+    let (gguf, mmproj, quant) = resolve_svg_model_paths(data_dir, &cfg, nv.as_ref());
+
+    kill_managed_server(llama_child);
+    let hold = gpu_hold_active();
+    let ngl = if hold || cfg.compute_mode == "cpu" || nv.is_none() {
+        "0"
+    } else {
+        "99"
+    };
+
+    emit_progress(
+        app,
+        format!("Step 3/3: Starting Unlimited-SVG ({quant}, 2048px DeepEncoder)…"),
+        0,
+        0,
+        98.0,
+        false,
+        None,
+    );
+
+    // Keep F16 KV cache (no -ctk q8_0) so SVG path coordinates retain full precision.
+    let args: Vec<String> = vec![
+        "-m".into(),
+        gguf.to_string_lossy().into_owned(),
+        "--mmproj".into(),
+        mmproj.to_string_lossy().into_owned(),
+        "-c".into(),
+        "31232".into(),
+        "-np".into(),
+        "1".into(),
+        "-ngl".into(),
+        ngl.into(),
+        "-fa".into(),
+        "on".into(),
+        "--offline".into(),
+        "--no-webui".into(),
+        "--jinja".into(),
+        "--host".into(),
+        "127.0.0.1".into(),
+        "--port".into(),
+        BUILTIN_PORT.to_string(),
+    ];
+
+    let child = spawn_llama_server_attempt(data_dir, &exe, &args)?;
+    if let Ok(mut guard) = llama_child.lock() {
+        *guard = Some(child);
+    }
+
+    match wait_for_server_ready(llama_child).await {
+        Ok(()) => {
+            set_active_runtime_role(ActiveRuntimeRole::UnlimitedSvg);
+            let mode_lbl = if ngl == "0" {
+                "CPU"
+            } else {
+                "CUDA (limn-engine)"
+            };
+            set_active_tier_label(Some(format!("{mode_lbl} · Unlimited-SVG {quant}")));
+            Ok(())
+        }
+        Err(exit_opt) => {
+            let tail = read_log_tail(&llama_server_log_path(data_dir), 8);
+            kill_managed_server(llama_child);
+            let reason = exit_opt
+                .map(|s| format!("exited ({s})"))
+                .unwrap_or_else(|| "timed out".into());
+            Err(format!(
+                "Unlimited-SVG server failed to start ({reason}): {tail}"
+            ))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1735,5 +2377,15 @@ mod tests {
         assert_eq!(args[dev_pos + 1], "Vulkan0");
         assert!(args.windows(2).any(|w| w == ["--split-mode", "none"]));
         assert!(args.windows(2).any(|w| w == ["--main-gpu", "0"]));
+    }
+
+    #[test]
+    fn runtime_config_deserializes_legacy_json_without_svg_fields() {
+        let legacy = r#"{"compute_mode":"gpu","storage_dir":"D:\\models"}"#;
+        let cfg: AiRuntimeConfig = serde_json::from_str(legacy).expect("legacy parse");
+        assert_eq!(cfg.compute_mode, "gpu");
+        assert_eq!(cfg.svg_quant, "auto");
+        assert!(cfg.svg_endpoint.is_none());
+        assert!(cfg.custom_svg_gguf_path.is_none());
     }
 }

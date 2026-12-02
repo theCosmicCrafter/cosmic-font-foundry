@@ -1094,3 +1094,421 @@ pub(crate) async fn foundry_ai_cancel_pull(state: State<'_, AppState>) -> Result
     state.ai_pull_cancel.store(true, Ordering::SeqCst);
     Ok(true)
 }
+
+// ---- Unlimited-SVG AI Image-to-SVG Vectorizer (llama-swap / Built-in limn-engine) ----
+
+#[derive(Serialize)]
+pub(crate) struct SvgBackendStatus {
+    ready: bool,
+    active_source: String,
+    llama_swap_url: String,
+    llama_swap_ready: bool,
+    has_builtin_engine: bool,
+    has_builtin_models: bool,
+    selected_quant: String,
+    approx_download_bytes: u64,
+    disk_free_bytes: u64,
+    gpu_summary: Option<String>,
+    gpu_hold: bool,
+    message: String,
+}
+
+#[derive(Clone, Serialize)]
+pub(crate) struct SvgTraceProgressPayload {
+    stage: String,
+    tokens: u64,
+    tok_per_s: f64,
+    partial_svg: String,
+}
+
+#[derive(Serialize)]
+pub(crate) struct SvgVectorizeResult {
+    svg: String,
+    contours: Vec<cosmic_foundry::model::Contour>,
+    tokens: u64,
+    decode_tok_s: f64,
+    stop_type: String,
+    complete: bool,
+    source: String,
+    warnings: Vec<String>,
+}
+
+fn emit_svg_progress(
+    app: Option<&AppHandle>,
+    stage: impl Into<String>,
+    tokens: u64,
+    tok_per_s: f64,
+    partial_svg: String,
+) {
+    if let Some(a) = app {
+        let _ = a.emit(
+            "svg-trace-progress",
+            SvgTraceProgressPayload {
+                stage: stage.into(),
+                tokens,
+                tok_per_s,
+                partial_svg,
+            },
+        );
+    }
+}
+
+fn preset_temperature(preset: &str) -> f64 {
+    match preset.trim().to_ascii_lowercase().as_str() {
+        "drawing" | "sketch" => 0.3,
+        "photo" | "natural" => 0.6,
+        _ => 0.0,
+    }
+}
+
+pub(crate) async fn check_svg_backend_internal(state: &AppState) -> SvgBackendStatus {
+    let cfg = ai_runtime::load_config(&state.env.data_dir);
+    let nv = ai_runtime::detect_nvidia_gpu();
+    let swap_url = cfg
+        .svg_endpoint
+        .clone()
+        .unwrap_or_else(|| ai_runtime::LLAMA_SWAP_DEFAULT_ENDPOINT.to_string());
+    let llama_swap_ready = ai_runtime::probe_llama_swap_svg(&swap_url).await;
+    let has_engine = ai_runtime::has_svg_engine(&state.env.data_dir, &cfg);
+    let has_models = ai_runtime::has_svg_models(&state.env.data_dir, &cfg, nv.as_ref());
+    let (_, _, quant) = ai_runtime::resolve_svg_model_paths(&state.env.data_dir, &cfg, nv.as_ref());
+    let approx_download_bytes = if quant == "q4_k_m" {
+        3_050_000_000
+    } else {
+        4_300_000_000
+    };
+    let target_dir = ai_runtime::effective_models_dir(&state.env.data_dir, &cfg);
+    let hw = ai_runtime::inspect_hardware_for_data_dir(&state.env.data_dir, &target_dir);
+
+    let (ready, active_source, message) = if llama_swap_ready {
+        (
+            true,
+            "llama-swap".to_string(),
+            format!("Connected to llama-swap ({swap_url}) — unlimited-svg ready."),
+        )
+    } else if has_engine && has_models {
+        (
+            true,
+            "builtin".to_string(),
+            format!("Built-in Unlimited-SVG ({quant}) & limn-engine ready."),
+        )
+    } else {
+        (
+            false,
+            "uninstalled".to_string(),
+            format!(
+                "Unlimited-SVG ({quant}) not downloaded yet (~{:.1} GB).",
+                approx_download_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+            ),
+        )
+    };
+
+    SvgBackendStatus {
+        ready,
+        active_source,
+        llama_swap_url: swap_url,
+        llama_swap_ready,
+        has_builtin_engine: has_engine,
+        has_builtin_models: has_models,
+        selected_quant: quant.to_string(),
+        approx_download_bytes,
+        disk_free_bytes: hw.disk_free_bytes,
+        gpu_summary: hw.gpu_summary,
+        gpu_hold: hw.gpu_hold,
+        message,
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn foundry_ai_check_svg_backend(
+    state: State<'_, AppState>,
+) -> Result<SvgBackendStatus, String> {
+    Ok(check_svg_backend_internal(&state).await)
+}
+
+#[tauri::command]
+pub(crate) async fn foundry_ai_pull_svg_model(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<SvgBackendStatus, String> {
+    ai_runtime::provision_svg_assets(&state.env.data_dir, Some(&app), Some(&state.ai_pull_cancel))
+        .await?;
+    Ok(check_svg_backend_internal(&state).await)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn vectorize_image_internal(
+    app: Option<&AppHandle>,
+    state: &AppState,
+    image_bytes: &[u8],
+    preset: &str,
+    seed: u32,
+    upm: u16,
+    strip_bg: bool,
+    gentle_anti_loop: bool,
+    keep_canvas: bool,
+    endpoint_override: Option<&str>,
+) -> Result<SvgVectorizeResult, String> {
+    use futures_util::StreamExt;
+    use std::time::{Duration, Instant};
+
+    state.ai_cancel.store(false, Ordering::SeqCst);
+    emit_svg_progress(app, "prepare", 0, 0.0, String::new());
+
+    let prepared = cosmic_foundry::unlimited_svg::prepare_image_bytes(image_bytes)?;
+    let b64_png = cosmic_foundry::unlimited_svg::base64_encode(&prepared.png_bytes);
+    let cfg = ai_runtime::load_config(&state.env.data_dir);
+
+    let custom_ep = endpoint_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| cfg.svg_endpoint.clone());
+
+    let (base_url, source_label) = if let Some(ep) = custom_ep {
+        let ep_clean = ep.trim_end_matches('/').to_string();
+        if ai_runtime::probe_llama_swap_svg(&ep_clean).await {
+            (
+                format!("{ep_clean}/upstream/unlimited-svg"),
+                "llama-swap".to_string(),
+            )
+        } else {
+            (ep_clean, "custom".to_string())
+        }
+    } else if ai_runtime::probe_llama_swap_svg(ai_runtime::LLAMA_SWAP_DEFAULT_ENDPOINT).await {
+        (
+            format!(
+                "{}/upstream/unlimited-svg",
+                ai_runtime::LLAMA_SWAP_DEFAULT_ENDPOINT
+            ),
+            "llama-swap".to_string(),
+        )
+    } else {
+        ai_runtime::ensure_svg_server_running(&state.env.data_dir, &state.llama_child, app).await?;
+        (
+            ai_runtime::BUILTIN_ENDPOINT.to_string(),
+            "builtin".to_string(),
+        )
+    };
+
+    emit_svg_progress(app, "connecting", 0, 0.0, String::new());
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(600))
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let props_url = format!("{base_url}/props");
+    let props_resp = client
+        .get(&props_url)
+        .send()
+        .await
+        .map_err(|e| format!("Failed to reach Unlimited-SVG backend ({props_url}): {e}"))?;
+    if !props_resp.status().is_success() {
+        return Err(format!(
+            "Unlimited-SVG /props returned HTTP {} ({props_url})",
+            props_resp.status()
+        ));
+    }
+    let props: Value = props_resp
+        .json()
+        .await
+        .map_err(|e| format!("Invalid /props JSON from Unlimited-SVG server: {e}"))?;
+    let marker = props["media_marker"].as_str().unwrap_or("<__media__>");
+
+    let temp = preset_temperature(preset);
+    let payload = json!({
+        "prompt": {
+            "prompt_string": format!("{marker} SVG:"),
+            "multimodal_data": [b64_png],
+        },
+        "temperature": temp,
+        "top_k": if temp > 0.0 { 0 } else { 1 },
+        "top_p": 1.0,
+        "min_p": 0.0,
+        "repeat_penalty": if gentle_anti_loop { 1.02 } else { 1.0 },
+        "seed": seed,
+        "n_predict": 30000,
+        "cache_prompt": false,
+        "stream": true,
+        "return_tokens": true,
+    });
+
+    let comp_url = format!("{base_url}/completion");
+    let resp = client
+        .post(&comp_url)
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| format!("Unlimited-SVG /completion request failed: {e}"))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(format!("Unlimited-SVG returned HTTP {status}: {body}"));
+    }
+
+    let mut raw_text = String::new();
+    let mut token_ids: Vec<i64> = Vec::new();
+    let mut stop_type = "eos".to_string();
+    let mut decode_tok_s = 0.0_f64;
+    let mut final_tokens = 0_u64;
+    let mut line_buf = String::new();
+    let start_t = Instant::now();
+    let mut last_preview = Instant::now() - Duration::from_millis(400);
+    let mut next_loop_check = 264usize;
+
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk_res) = stream.next().await {
+        if state.ai_cancel.load(Ordering::SeqCst) {
+            stop_type = "cancelled".to_string();
+            break;
+        }
+        let chunk = chunk_res.map_err(|e| format!("Unlimited-SVG stream error: {e}"))?;
+        line_buf.push_str(&String::from_utf8_lossy(&chunk));
+
+        while let Some(nl_pos) = line_buf.find('\n') {
+            let line = line_buf[..nl_pos].trim_end_matches('\r').to_string();
+            line_buf.drain(..=nl_pos);
+            let Some(data) = line.strip_prefix("data: ") else {
+                continue;
+            };
+            if data == "[DONE]" {
+                break;
+            }
+            let event = serde_json::from_str::<Value>(data)
+                .map_err(|e| format!("Invalid JSON event from Unlimited-SVG server: {e}"))?;
+            if let Some(err_val) = event.get("error") {
+                return Err(format!("Unlimited-SVG engine error: {err_val}"));
+            }
+            if let Some(piece) = event["content"].as_str() {
+                raw_text.push_str(piece);
+            }
+            if let Some(ids) = event["tokens"].as_array() {
+                for id in ids {
+                    if let Some(n) = id.as_i64() {
+                        token_ids.push(n);
+                    }
+                }
+            }
+
+            if last_preview.elapsed() >= Duration::from_millis(330) {
+                let elapsed = start_t.elapsed().as_secs_f64().max(0.05);
+                let live_tok_s = token_ids.len() as f64 / elapsed;
+                let preview = cosmic_foundry::unlimited_svg::extract_and_crop_svg(
+                    &raw_text,
+                    prepared.placed,
+                    prepared.orig_size,
+                    keep_canvas,
+                )
+                .map(|(s, _)| s)
+                .unwrap_or_default();
+                emit_svg_progress(
+                    app,
+                    "streaming",
+                    token_ids.len() as u64,
+                    live_tok_s,
+                    preview,
+                );
+                last_preview = Instant::now();
+            }
+
+            if event["stop"].as_bool() == Some(true) {
+                let timings = &event["timings"];
+                final_tokens = timings["predicted_n"]
+                    .as_u64()
+                    .unwrap_or(token_ids.len() as u64);
+                decode_tok_s = timings["predicted_per_second"].as_f64().unwrap_or_else(|| {
+                    let secs = start_t.elapsed().as_secs_f64().max(0.05);
+                    final_tokens as f64 / secs
+                });
+                stop_type = event["stop_type"].as_str().unwrap_or("eos").to_string();
+                break;
+            }
+
+            if token_ids.len() >= next_loop_check {
+                if cosmic_foundry::unlimited_svg::stuck_in_loop(&token_ids, 256, 8) {
+                    stop_type = "loop_guard".to_string();
+                    final_tokens = token_ids.len() as u64;
+                    decode_tok_s = final_tokens as f64 / start_t.elapsed().as_secs_f64().max(0.05);
+                    break;
+                }
+                while next_loop_check <= token_ids.len() {
+                    next_loop_check += 16;
+                }
+            }
+        }
+
+        if matches!(stop_type.as_str(), "loop_guard" | "cancelled") {
+            break;
+        }
+    }
+
+    if final_tokens == 0 {
+        final_tokens = token_ids.len() as u64;
+        if decode_tok_s == 0.0 && final_tokens > 0 {
+            decode_tok_s = final_tokens as f64 / start_t.elapsed().as_secs_f64().max(0.05);
+        }
+    }
+
+    let (svg, complete) = cosmic_foundry::unlimited_svg::extract_and_crop_svg(
+        &raw_text,
+        prepared.placed,
+        prepared.orig_size,
+        keep_canvas,
+    )?;
+    let mut warnings = cosmic_foundry::unlimited_svg::svg_safety_warnings(&svg);
+    if !complete {
+        warnings.push(format!(
+            "Output closed early ({stop_type}); partial SVG recovered."
+        ));
+    }
+    let contours =
+        match cosmic_foundry::unlimited_svg::svg_to_glyph_contours(&svg, upm.max(100), strip_bg) {
+            Ok(c) => c,
+            Err(e) => {
+                warnings.push(format!("Contour import notice: {e}"));
+                Vec::new()
+            }
+        };
+
+    emit_svg_progress(app, "done", final_tokens, decode_tok_s, svg.clone());
+
+    Ok(SvgVectorizeResult {
+        svg,
+        contours,
+        tokens: final_tokens,
+        decode_tok_s,
+        stop_type,
+        complete,
+        source: source_label,
+        warnings,
+    })
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn foundry_ai_vectorize_image(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    image_bytes: Vec<u8>,
+    preset: Option<String>,
+    seed: Option<u32>,
+    upm: Option<u16>,
+    strip_bg: Option<bool>,
+    gentle_anti_loop: Option<bool>,
+    keep_canvas: Option<bool>,
+    endpoint_override: Option<String>,
+) -> Result<SvgVectorizeResult, String> {
+    vectorize_image_internal(
+        Some(&app),
+        &state,
+        &image_bytes,
+        preset.as_deref().unwrap_or("exact"),
+        seed.unwrap_or(0),
+        upm.unwrap_or(1000),
+        strip_bg.unwrap_or(true),
+        gentle_anti_loop.unwrap_or(false),
+        keep_canvas.unwrap_or(false),
+        endpoint_override.as_deref(),
+    )
+    .await
+}

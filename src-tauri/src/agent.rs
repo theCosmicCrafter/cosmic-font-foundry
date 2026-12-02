@@ -892,6 +892,21 @@ pub fn mcp_tools_list() -> Vec<Value> {
                 "required": ["character", "style_prompt"]
             }
         }),
+        json!({
+            "name": "foundry_ai_vectorize_image",
+            "description": "Vectorize a raster image into clean layered SVG and normalized font Bezier contours using Baidu Unlimited-SVG (prefers local llama-swap on :8082 or built-in limn-engine).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "image_path": { "type": "string", "description": "Path to a local raster image (PNG, JPG, WebP, BMP)." },
+                    "preset": { "type": "string", "description": "Sampling preset: 'exact' (0.0), 'drawing' (0.3), or 'photo' (0.6). Default 'exact'." },
+                    "upm": { "type": "integer", "description": "Target units-per-em grid (default 1000)." },
+                    "strip_bg": { "type": "boolean", "description": "Strip full-canvas background rects before contour import (default true)." },
+                    "gentle_anti_loop": { "type": "boolean", "description": "Use repeat_penalty=1.02 to avoid greedy stroke loops (default false)." }
+                },
+                "required": ["image_path"]
+            }
+        }),
     ]
 }
 
@@ -1384,6 +1399,38 @@ fn execute_tool(
                 "bbox": bbox,
                 "contours": contours,
             }))
+        }
+        "foundry_ai_vectorize_image" => {
+            let image_path = args["image_path"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("Missing required argument: image_path")?;
+            let bytes = fs::read(image_path)
+                .map_err(|e| format!("Failed to read image {image_path}: {e}"))?;
+            let preset = args["preset"].as_str().unwrap_or("exact");
+            let upm = args["upm"]
+                .as_u64()
+                .and_then(|v| u16::try_from(v).ok())
+                .filter(|&v| v > 0)
+                .unwrap_or(1000);
+            let strip_bg = args["strip_bg"].as_bool().unwrap_or(true);
+            let anti_loop = args["gentle_anti_loop"].as_bool().unwrap_or(false);
+            let state = app.state::<crate::AppState>();
+            let res =
+                tauri::async_runtime::block_on(crate::commands::ai::vectorize_image_internal(
+                    Some(app),
+                    &state,
+                    &bytes,
+                    preset,
+                    0,
+                    upm,
+                    strip_bg,
+                    anti_loop,
+                    false,
+                    None,
+                ))?;
+            Ok(serde_json::to_value(res).map_err(|e| e.to_string())?)
         }
         _ => Err(format!("Unknown MCP tool: {name}")),
     };
@@ -2348,7 +2395,7 @@ mod tests {
     #[test]
     fn mcp_tools_list_and_status_schema_are_valid() {
         let tools = mcp_tools_list();
-        assert_eq!(tools.len(), 16);
+        assert_eq!(tools.len(), 17);
         let expected_names = [
             "cosmic_get_status",
             "cosmic_search_fonts",
@@ -2366,6 +2413,7 @@ mod tests {
             "cosmic_vibe_search_fonts",
             "cosmic_find_outline_duplicates",
             "cosmic_foundry_ai_generate_glyph",
+            "foundry_ai_vectorize_image",
         ];
         let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
         for expected in expected_names {
@@ -2399,6 +2447,7 @@ mod tests {
             vec!["path", "out_path"]
         );
         assert_eq!(reqs("cosmic_foundry_trace_image"), vec!["image_path"]);
+        assert_eq!(reqs("foundry_ai_vectorize_image"), vec!["image_path"]);
         assert_eq!(
             reqs("cosmic_foundry_generate_style"),
             vec!["kind", "out_path"]
@@ -2432,6 +2481,7 @@ mod tests {
             "cosmic_vibe_search_fonts",
             "cosmic_find_outline_duplicates",
             "cosmic_foundry_ai_generate_glyph",
+            "foundry_ai_vectorize_image",
         ];
         let mutating = [
             "cosmic_toggle_fonts",
@@ -2529,7 +2579,7 @@ mod tests {
 
         let (h2, r2) = send_rpc(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#);
         assert!(h2.starts_with("HTTP/1.1 200 OK"));
-        assert_eq!(r2["result"]["tools"].as_array().unwrap().len(), 16);
+        assert_eq!(r2["result"]["tools"].as_array().unwrap().len(), 17);
 
         server.join().unwrap();
     }

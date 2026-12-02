@@ -1,7 +1,10 @@
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::{Duration, Instant};
 
 use cosmic_foundry::compiler::{compile_ttf, import_ufo};
 use cosmic_foundry::import::fork_font_file;
@@ -12,6 +15,10 @@ use cosmic_foundry::qa::{audit_project, autofix_project, QaReport, QaSeverity};
 use cosmic_foundry::styles::{generate_style_variant, StyleVariantKind};
 use cosmic_foundry::trace::{trace_glyph_sheet, TraceOptions};
 use cosmic_foundry::typography::auto_space_project;
+use cosmic_foundry::unlimited_svg::{
+    base64_encode, extract_and_crop_svg, prepare_image_bytes, strip_canvas_background,
+    stuck_in_loop, svg_safety_warnings,
+};
 use cosmic_foundry::vibe::search_fonts_by_vibe;
 use serde_json::json;
 
@@ -36,6 +43,9 @@ SUBCOMMANDS:
 
   svg-dir <dir> --out <OUT.ttf> [--family <NAME>] [--upm <1000>]
       Assemble a folder of SVG glyph files and compile to TTF.
+
+  smart-trace <image_path> --out <OUT.svg> [--endpoint <URL>] [--preset <exact|drawing|photo>] [--seed <N>] [--keep-canvas] [--strip-bg] [--anti-loop] [--json]
+      Vectorize a raster image into clean SVG via Unlimited-SVG (llama-swap or limn-engine).
 
   qa <font_or_ufo_path> [--json]
       Audit a .ttf/.otf font or UFO directory. Exits with code 2 if errors > 0.
@@ -68,6 +78,11 @@ USAGE:
             "\
 USAGE:
   cosmic-foundry svg-dir <dir> --out <OUT.ttf> [--family <NAME>] [--upm <1000>] [--json]"
+        }
+        "smart-trace" => {
+            "\
+USAGE:
+  cosmic-foundry smart-trace <image_path> --out <OUT.svg> [--endpoint http://127.0.0.1:8082] [--preset exact|drawing|photo] [--seed <N>] [--keep-canvas] [--strip-bg] [--anti-loop] [--json]"
         }
         "qa" => {
             "\
@@ -418,6 +433,587 @@ fn cmd_trace_sheet(args: &[String], json_mode: bool) -> Result<ExitCode, String>
             compiled.ttf_bytes.len()
         );
     }
+    Ok(ExitCode::SUCCESS)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HttpEndpoint {
+    host: String,
+    port: u16,
+    base_path: String,
+}
+
+impl HttpEndpoint {
+    fn host_header(&self) -> String {
+        if self.host.contains(':') {
+            format!("[{}]:{}", self.host, self.port)
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
+
+    fn path_for(&self, suffix: &str) -> String {
+        let suffix = if suffix.starts_with('/') {
+            suffix.to_string()
+        } else {
+            format!("/{suffix}")
+        };
+        if self.base_path.is_empty() {
+            suffix
+        } else {
+            format!("{}{}", self.base_path, suffix)
+        }
+    }
+}
+
+fn parse_http_endpoint(raw: &str) -> Result<HttpEndpoint, String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.starts_with("https://") {
+        return Err(
+            "https:// endpoints are not supported by headless smart-trace; use a local http:// endpoint (e.g. http://127.0.0.1:8082)".to_string(),
+        );
+    }
+    let rest = trimmed
+        .strip_prefix("http://")
+        .ok_or_else(|| format!("invalid endpoint URL '{raw}': expected http://host:port"))?;
+    let (authority, path_part) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    if authority.is_empty() {
+        return Err(format!("missing host in endpoint URL '{raw}'"));
+    }
+    let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
+        let close_idx = after_open
+            .find(']')
+            .ok_or_else(|| format!("unclosed IPv6 host in '{raw}'"))?;
+        let host = &after_open[..close_idx];
+        let tail = &after_open[close_idx + 1..];
+        let port = if tail.is_empty() {
+            80
+        } else if let Some(p_str) = tail.strip_prefix(':') {
+            p_str
+                .parse::<u16>()
+                .map_err(|_| format!("invalid port '{p_str}' in '{raw}'"))?
+        } else {
+            return Err(format!("invalid host/port in '{raw}'"));
+        };
+        (host.to_string(), port)
+    } else if let Some((h, p_str)) = authority.rsplit_once(':') {
+        let port = p_str
+            .parse::<u16>()
+            .map_err(|_| format!("invalid port '{p_str}' in '{raw}'"))?;
+        (h.to_string(), port)
+    } else {
+        (authority.to_string(), 80)
+    };
+    if host.is_empty() {
+        return Err(format!("missing host in endpoint URL '{raw}'"));
+    }
+    let base_path = path_part.trim_end_matches('/').to_string();
+    Ok(HttpEndpoint {
+        host,
+        port,
+        base_path,
+    })
+}
+
+struct ChunkedBodyReader<R> {
+    inner: R,
+    remaining_in_chunk: usize,
+    done: bool,
+}
+
+impl<R: BufRead> ChunkedBodyReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            remaining_in_chunk: 0,
+            done: false,
+        }
+    }
+
+    fn consume_crlf(&mut self) -> std::io::Result<()> {
+        let mut line = String::new();
+        self.inner.read_line(&mut line)?;
+        Ok(())
+    }
+
+    fn read_next_chunk_header(&mut self) -> std::io::Result<bool> {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = self.inner.read_line(&mut line)?;
+            if n == 0 {
+                self.done = true;
+                return Ok(false);
+            }
+            let size_hex = line.split(';').next().unwrap_or("").trim();
+            if size_hex.is_empty() {
+                continue;
+            }
+            let size = usize::from_str_radix(size_hex, 16).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("invalid HTTP chunk size '{size_hex}'"),
+                )
+            })?;
+            if size == 0 {
+                // Drain optional trailers until blank line.
+                loop {
+                    line.clear();
+                    if self.inner.read_line(&mut line)? == 0 || line == "\n" || line == "\r\n" {
+                        break;
+                    }
+                }
+                self.done = true;
+                return Ok(false);
+            }
+            self.remaining_in_chunk = size;
+            return Ok(true);
+        }
+    }
+}
+
+impl<R: BufRead> Read for ChunkedBodyReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.done || buf.is_empty() {
+            return Ok(0);
+        }
+        if self.remaining_in_chunk == 0 && !self.read_next_chunk_header()? {
+            return Ok(0);
+        }
+        let max_read = buf.len().min(self.remaining_in_chunk);
+        let n = self.inner.read(&mut buf[..max_read])?;
+        if n == 0 {
+            self.done = true;
+            return Ok(0);
+        }
+        self.remaining_in_chunk -= n;
+        if self.remaining_in_chunk == 0 {
+            self.consume_crlf()?;
+        }
+        Ok(n)
+    }
+}
+
+fn connect_endpoint(endpoint: &HttpEndpoint, read_timeout_secs: u64) -> Result<TcpStream, String> {
+    let addr_str = format!("{}:{}", endpoint.host, endpoint.port);
+    let sock_addr = addr_str
+        .to_socket_addrs()
+        .map_err(|e| format!("failed to resolve '{addr_str}': {e}"))?
+        .next()
+        .ok_or_else(|| format!("no socket address found for '{addr_str}'"))?;
+    let stream = TcpStream::connect_timeout(&sock_addr, Duration::from_secs(10))
+        .map_err(|e| format!("failed to connect to http://{addr_str}: {e}"))?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(read_timeout_secs)))
+        .map_err(|e| format!("failed to set read timeout: {e}"))?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(30)))
+        .map_err(|e| format!("failed to set write timeout: {e}"))?;
+    Ok(stream)
+}
+
+fn send_http_request(
+    endpoint: &HttpEndpoint,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+    read_timeout_secs: u64,
+) -> Result<(u16, bool, BufReader<TcpStream>), String> {
+    let mut stream = connect_endpoint(endpoint, read_timeout_secs)?;
+    let body_bytes = body.unwrap_or(&[]);
+    let mut header = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nAccept: application/json, text/event-stream\r\n",
+        endpoint.host_header()
+    );
+    if body.is_some() {
+        header.push_str(&format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            body_bytes.len()
+        ));
+    }
+    header.push_str("\r\n");
+
+    stream
+        .write_all(header.as_bytes())
+        .map_err(|e| format!("failed sending HTTP headers to {path}: {e}"))?;
+    if !body_bytes.is_empty() {
+        stream
+            .write_all(body_bytes)
+            .map_err(|e| format!("failed sending HTTP body to {path}: {e}"))?;
+    }
+    stream
+        .flush()
+        .map_err(|e| format!("failed flushing HTTP request to {path}: {e}"))?;
+
+    let mut reader = BufReader::new(stream);
+    let mut status_line = String::new();
+    let n = reader
+        .read_line(&mut status_line)
+        .map_err(|e| format!("failed reading HTTP status from {path}: {e}"))?;
+    if n == 0 {
+        return Err(format!(
+            "server closed connection reading status from {path}"
+        ));
+    }
+    let status = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or_else(|| format!("malformed HTTP status line: '{}'", status_line.trim()))?;
+
+    let mut is_chunked = false;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let bytes = reader
+            .read_line(&mut line)
+            .map_err(|e| format!("failed reading HTTP headers from {path}: {e}"))?;
+        if bytes == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("transfer-encoding")
+                && value.to_ascii_lowercase().contains("chunked")
+            {
+                is_chunked = true;
+            }
+        }
+    }
+
+    Ok((status, is_chunked, reader))
+}
+
+fn read_http_body_to_string(
+    is_chunked: bool,
+    mut reader: BufReader<TcpStream>,
+) -> Result<String, String> {
+    let mut buf = Vec::new();
+    if is_chunked {
+        ChunkedBodyReader::new(reader)
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("failed reading chunked HTTP body: {e}"))?;
+    } else {
+        reader
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("failed reading HTTP body: {e}"))?;
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn probe_svg_endpoint(endpoint: &HttpEndpoint) -> Result<(bool, String), String> {
+    let default_marker = "<__media__>".to_string();
+    let swap_props = endpoint.path_for("/upstream/unlimited-svg/props");
+    let (status, chunked, reader) = send_http_request(endpoint, "GET", &swap_props, None, 30)?;
+    let swap_body = read_http_body_to_string(chunked, reader)?;
+    if status == 200 {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&swap_body) {
+            let marker = val
+                .get("media_marker")
+                .and_then(|m| m.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or(default_marker);
+            return Ok((true, marker));
+        }
+    }
+
+    let direct_props = endpoint.path_for("/props");
+    let (d_status, d_chunked, d_reader) =
+        send_http_request(endpoint, "GET", &direct_props, None, 30)?;
+    let direct_body = read_http_body_to_string(d_chunked, d_reader)?;
+    if d_status == 200 {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&direct_body) {
+            let marker = val
+                .get("media_marker")
+                .and_then(|m| m.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or(default_marker);
+            return Ok((false, marker));
+        }
+    }
+
+    Err(format!(
+        "Unlimited-SVG backend not ready at http://{} (/upstream/unlimited-svg/props -> HTTP {}, /props -> HTTP {})",
+        endpoint.host_header(),
+        status,
+        d_status
+    ))
+}
+
+#[derive(Clone, Copy)]
+struct SmartTracePreset {
+    name: &'static str,
+    temperature: f64,
+    top_p: f64,
+    top_k: i64,
+    min_p: f64,
+    repeat_penalty: f64,
+    default_seed: i64,
+}
+
+fn parse_smart_trace_preset(name: &str) -> Result<SmartTracePreset, String> {
+    match name.to_ascii_lowercase().as_str() {
+        "exact" => Ok(SmartTracePreset {
+            name: "exact",
+            temperature: 0.0,
+            top_p: 1.0,
+            top_k: 1,
+            min_p: 0.0,
+            repeat_penalty: 1.0,
+            default_seed: 42,
+        }),
+        "drawing" => Ok(SmartTracePreset {
+            name: "drawing",
+            temperature: 0.25,
+            top_p: 0.90,
+            top_k: 40,
+            min_p: 0.05,
+            repeat_penalty: 1.05,
+            default_seed: -1,
+        }),
+        "photo" => Ok(SmartTracePreset {
+            name: "photo",
+            temperature: 0.40,
+            top_p: 0.95,
+            top_k: 60,
+            min_p: 0.05,
+            repeat_penalty: 1.05,
+            default_seed: -1,
+        }),
+        other => Err(format!(
+            "invalid --preset '{other}': expected exact, drawing, or photo"
+        )),
+    }
+}
+
+fn stream_sse_lines<R: BufRead, F: FnMut(&str) -> Result<bool, String>>(
+    reader: &mut R,
+    mut on_data: F,
+) -> Result<(), String> {
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader
+            .read_line(&mut line)
+            .map_err(|e| format!("SSE stream read error: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if let Some(payload) = trimmed.strip_prefix("data:") {
+            let data = payload.trim();
+            if data == "[DONE]" {
+                break;
+            }
+            if !data.is_empty() && !on_data(data)? {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn same_target_file(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+fn cmd_smart_trace(args: &[String], json_mode: bool) -> Result<ExitCode, String> {
+    let mut image_path: Option<PathBuf> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut endpoint_url = "http://127.0.0.1:8082".to_string();
+    let mut preset_name = "exact".to_string();
+    let mut seed_override: Option<i64> = None;
+    let mut keep_canvas = false;
+    let mut strip_bg = false;
+    let mut anti_loop = false;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" => {
+                out_path = Some(PathBuf::from(next_flag_value(args, &mut i, "--out")?));
+            }
+            "--endpoint" => {
+                endpoint_url = next_flag_value(args, &mut i, "--endpoint")?;
+            }
+            "--preset" => {
+                preset_name = next_flag_value(args, &mut i, "--preset")?;
+            }
+            "--seed" => {
+                let val = next_flag_value(args, &mut i, "--seed")?;
+                seed_override = Some(
+                    val.parse::<i64>()
+                        .map_err(|_| format!("invalid --seed integer '{val}'"))?,
+                );
+            }
+            "--keep-canvas" => keep_canvas = true,
+            "--strip-bg" => strip_bg = true,
+            "--anti-loop" => anti_loop = true,
+            flag if flag.starts_with('-') => {
+                return Err(format!("unknown option '{flag}' for smart-trace"));
+            }
+            pos => {
+                if image_path.is_some() {
+                    return Err(format!("unexpected positional argument '{pos}'"));
+                }
+                image_path = Some(PathBuf::from(pos));
+            }
+        }
+        i += 1;
+    }
+
+    let image_path = image_path.ok_or("missing required <image_path>")?;
+    let out_path = out_path.ok_or("missing required --out <OUT.svg>")?;
+    if same_target_file(&image_path, &out_path) {
+        return Err(format!(
+            "refusing to overwrite input image '{}'",
+            out_path.display()
+        ));
+    }
+
+    let preset = parse_smart_trace_preset(&preset_name)?;
+    let endpoint = parse_http_endpoint(&endpoint_url)?;
+    let raw_bytes = fs::read(&image_path)
+        .map_err(|e| format!("failed to read '{}': {e}", image_path.display()))?;
+    let prepared = prepare_image_bytes(&raw_bytes)?;
+
+    let t0 = Instant::now();
+    let (is_llama_swap, media_marker) = probe_svg_endpoint(&endpoint)?;
+    let completion_path = if is_llama_swap {
+        endpoint.path_for("/upstream/unlimited-svg/completion")
+    } else {
+        endpoint.path_for("/completion")
+    };
+
+    let payload = json!({
+        "prompt": {
+            "prompt_string": format!("{media_marker} SVG:"),
+            "multimodal_data": [base64_encode(&prepared.png_bytes)],
+        },
+        "stream": true,
+        "return_tokens": true,
+        "cache_prompt": false,
+        "n_predict": 30000,
+        "temperature": preset.temperature,
+        "top_p": preset.top_p,
+        "top_k": preset.top_k,
+        "min_p": preset.min_p,
+        "repeat_penalty": preset.repeat_penalty,
+        "seed": seed_override.unwrap_or(preset.default_seed),
+    });
+    let body_bytes = serde_json::to_vec(&payload)
+        .map_err(|e| format!("failed to serialize request payload: {e}"))?;
+
+    let (status, chunked, reader) =
+        send_http_request(&endpoint, "POST", &completion_path, Some(&body_bytes), 300)?;
+    if status != 200 {
+        let err_body = read_http_body_to_string(chunked, reader)?;
+        return Err(format!(
+            "POST {completion_path} failed with HTTP {status}: {}",
+            err_body.trim()
+        ));
+    }
+
+    let mut raw_text = String::new();
+    let mut token_ids: Vec<i64> = Vec::new();
+    let mut tokens_generated: usize = 0;
+    let mut loop_broken = false;
+
+    let mut handle_event = |data: &str| -> Result<bool, String> {
+        let val: serde_json::Value =
+            serde_json::from_str(data).map_err(|e| format!("invalid JSON in SSE stream: {e}"))?;
+        if let Some(err) = val.get("error") {
+            return Err(format!("server error: {err}"));
+        }
+        if let Some(piece) = val.get("content").and_then(|c| c.as_str()) {
+            raw_text.push_str(piece);
+        }
+        if let Some(arr) = val.get("tokens").and_then(|t| t.as_array()) {
+            let chunk_tokens: Vec<i64> = arr.iter().filter_map(|x| x.as_i64()).collect();
+            tokens_generated += chunk_tokens.len().max(1);
+            token_ids.extend(chunk_tokens);
+        } else if val
+            .get("content")
+            .and_then(|c| c.as_str())
+            .is_some_and(|s| !s.is_empty())
+        {
+            tokens_generated += 1;
+        }
+        if let Some(predicted) = val.get("tokens_predicted").and_then(|v| v.as_u64()) {
+            tokens_generated = predicted as usize;
+        }
+        if anti_loop && stuck_in_loop(&token_ids, 40, 20) {
+            loop_broken = true;
+            return Ok(false);
+        }
+        Ok(val.get("stop").and_then(|s| s.as_bool()) != Some(true))
+    };
+
+    if chunked {
+        let mut sse_reader = BufReader::new(ChunkedBodyReader::new(reader));
+        stream_sse_lines(&mut sse_reader, &mut handle_event)?;
+    } else {
+        let mut sse_reader = reader;
+        stream_sse_lines(&mut sse_reader, &mut handle_event)?;
+    }
+
+    let (mut svg, is_complete) =
+        extract_and_crop_svg(&raw_text, prepared.placed, prepared.orig_size, keep_canvas)?;
+    let auto_closed = !is_complete;
+    if strip_bg {
+        svg = strip_canvas_background(&svg);
+    }
+    let warnings = svg_safety_warnings(&svg);
+    write_output_bytes(&out_path, svg.as_bytes())?;
+
+    let elapsed_secs = t0.elapsed().as_secs_f64();
+    if json_mode {
+        let out_payload = json!({
+            "input": image_path.to_string_lossy(),
+            "output": out_path.to_string_lossy(),
+            "backend": if is_llama_swap { "llama-swap" } else { "limn-engine" },
+            "endpoint": endpoint_url,
+            "preset": preset.name,
+            "orig_size": [prepared.orig_size.0, prepared.orig_size.1],
+            "had_alpha": prepared.had_alpha,
+            "tokens_generated": tokens_generated,
+            "elapsed_secs": elapsed_secs,
+            "auto_closed": auto_closed,
+            "loop_broken": loop_broken,
+            "bytes": svg.len(),
+            "safety_warnings": warnings,
+        });
+        let out = serde_json::to_string_pretty(&out_payload)
+            .map_err(|e| format!("failed to serialize JSON: {e}"))?;
+        println!("{out}");
+    } else {
+        for warn in &warnings {
+            eprintln!("warning: {warn}");
+        }
+        println!(
+            "Smart-traced '{}' ({}x{}) -> '{}' ({} bytes, {} tok, {:.2}s, auto_closed={}, loop_broken={})",
+            image_path.display(),
+            prepared.orig_size.0,
+            prepared.orig_size.1,
+            out_path.display(),
+            svg.len(),
+            tokens_generated,
+            elapsed_secs,
+            auto_closed,
+            loop_broken
+        );
+    }
+
     Ok(ExitCode::SUCCESS)
 }
 
@@ -894,6 +1490,7 @@ fn run(raw_args: Vec<String>) -> Result<ExitCode, String> {
     match cmd {
         "trace-sheet" => cmd_trace_sheet(rest, json_mode),
         "svg-dir" => cmd_svg_dir(rest, json_mode),
+        "smart-trace" => cmd_smart_trace(rest, json_mode),
         "qa" => cmd_qa(rest, json_mode),
         "autofix" => cmd_autofix(rest, json_mode),
         "style" => cmd_style(rest, json_mode),
@@ -924,5 +1521,44 @@ fn main() -> ExitCode {
             eprintln!("error: {err}");
             ExitCode::from(1)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn parse_http_endpoint_handles_prefix_and_rejects_https() {
+        let ep = parse_http_endpoint("http://127.0.0.1:8082/proxy/").expect("valid http URL");
+        assert_eq!(ep.host, "127.0.0.1");
+        assert_eq!(ep.port, 8082);
+        assert_eq!(ep.base_path, "/proxy");
+        assert_eq!(ep.path_for("/completion"), "/proxy/completion");
+
+        let bare = parse_http_endpoint("http://localhost:17421").expect("bare host:port");
+        assert_eq!(bare.port, 17421);
+        assert_eq!(bare.path_for("/props"), "/props");
+
+        let https_err = parse_http_endpoint("https://127.0.0.1:8082").unwrap_err();
+        assert!(https_err.contains("https://"));
+    }
+
+    #[test]
+    fn chunked_body_reader_decodes_multi_chunk_payload() {
+        let wire = b"5\r\nhello\r\n6;ext=1\r\n world\r\n0\r\nX-Trailer: ok\r\n\r\n";
+        let mut reader = ChunkedBodyReader::new(Cursor::new(&wire[..]));
+        let mut out = String::new();
+        reader.read_to_string(&mut out).expect("chunk decode");
+        assert_eq!(out, "hello world");
+    }
+
+    #[test]
+    fn smart_trace_preset_rejects_unknown_name() {
+        assert!(parse_smart_trace_preset("exact").is_ok());
+        assert!(parse_smart_trace_preset("drawing").is_ok());
+        assert!(parse_smart_trace_preset("photo").is_ok());
+        assert!(parse_smart_trace_preset("bogus").is_err());
     }
 }

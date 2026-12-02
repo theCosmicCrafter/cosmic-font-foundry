@@ -1,5 +1,6 @@
 <script>
-  import { onDestroy } from "svelte";
+  import { onDestroy, onMount } from "svelte";
+  import { listen } from "@tauri-apps/api/event";
   import {
     ImagePlus,
     Upload,
@@ -12,7 +13,15 @@
     Feather,
     X,
     Trash,
+    Sparkles,
+    Download,
+    Square,
+    Check,
+    WandSparkles,
+    RefreshCw,
   } from "@lucide/svelte";
+  import { invokeCmd } from "../../lib/fonts.svelte.js";
+  import { inTauri } from "../../lib/settings.svelte.js";
 
   let {
     upm = 1000,
@@ -21,6 +30,8 @@
     onTraceSheet = null,
     onApplyOutlineStroke = null,
     onApplyCalligraphy = null,
+    onApplySmartContours = null,
+    onSendToVecGlypher = null,
     onclose = null,
   } = $props();
 
@@ -60,9 +71,149 @@
     }
   }
 
+  // Tracer engine: "bitmap" | "ai_svg"
+  let tracerEngine = $state("bitmap");
+  let svgPreset = $state("exact");
+  let stripBg = $state(true);
+  let gentleAntiLoop = $state(false);
+  let svgStatus = $state(null);
+  let checkingSvg = $state(false);
+  let pullingSvg = $state(false);
+  let pullProgress = $state(null);
+  let smartTracing = $state(false);
+  let smartResult = $state(null);
+  let smartError = $state("");
+  let liveTokens = $state(0);
+  let liveTokPerSec = $state(0);
+  let liveStage = $state("");
+  let liveSvgBlobUrl = $state("");
+  let unlistenPull = null;
+  let unlistenSvgProgress = null;
+
+  function revokeSvgBlob() {
+    if (liveSvgBlobUrl) {
+      URL.revokeObjectURL(liveSvgBlobUrl);
+      liveSvgBlobUrl = "";
+    }
+  }
+
+  function setLiveSvgPreview(svgText) {
+    revokeSvgBlob();
+    if (svgText && svgText.includes("<svg")) {
+      const blob = new Blob([svgText], { type: "image/svg+xml" });
+      liveSvgBlobUrl = URL.createObjectURL(blob);
+    }
+  }
+
+  onMount(async () => {
+    if (!inTauri) return;
+    unlistenPull = await listen("ai-pull-progress", (e) => {
+      if (!pullingSvg) return;
+      pullProgress = e.payload;
+      if (e.payload?.done) {
+        pullingSvg = false;
+      }
+    });
+    unlistenSvgProgress = await listen("svg-trace-progress", (e) => {
+      if (!smartTracing) return;
+      const p = e.payload;
+      liveStage = p?.stage ?? "";
+      liveTokens = Number(p?.tokens ?? 0);
+      liveTokPerSec = Number(p?.tok_per_s ?? 0);
+      if (p?.partial_svg) {
+        setLiveSvgPreview(p.partial_svg);
+      }
+    });
+    await refreshSvgBackend();
+  });
+
   onDestroy(() => {
     revokePreview();
+    revokeSvgBlob();
+    unlistenPull?.();
+    unlistenSvgProgress?.();
   });
+
+  async function refreshSvgBackend() {
+    if (!inTauri || checkingSvg) return;
+    checkingSvg = true;
+    try {
+      svgStatus = await invokeCmd("foundry_ai_check_svg_backend");
+    } catch (e) {
+      smartError = String(e);
+    } finally {
+      checkingSvg = false;
+    }
+  }
+
+  async function downloadSvgModel() {
+    if (!inTauri || pullingSvg) return;
+    pullingSvg = true;
+    smartError = "";
+    pullProgress = { status: "Starting Unlimited-SVG download…", percent: 0, done: false };
+    try {
+      svgStatus = await invokeCmd("foundry_ai_pull_svg_model");
+    } catch (e) {
+      smartError = String(e);
+    } finally {
+      pullingSvg = false;
+    }
+  }
+
+  async function cancelSvgDownload() {
+    if (!inTauri || !pullingSvg) return;
+    try {
+      await invokeCmd("foundry_ai_cancel_pull");
+    } finally {
+      pullingSvg = false;
+    }
+  }
+
+  async function runAiSmartTrace() {
+    if (!inTauri || smartTracing || !imageBytes?.length) return;
+    smartTracing = true;
+    smartError = "";
+    smartResult = null;
+    liveTokens = 0;
+    liveTokPerSec = 0;
+    liveStage = "prepare";
+    revokeSvgBlob();
+    try {
+      const res = await invokeCmd("foundry_ai_vectorize_image", {
+        imageBytes,
+        preset: svgPreset,
+        seed: 0,
+        upm: Number(upm) || 1000,
+        stripBg,
+        gentleAntiLoop,
+        keepCanvas: false,
+        endpointOverride: null,
+      });
+      smartResult = res;
+      if (res?.svg) setLiveSvgPreview(res.svg);
+      liveTokens = Number(res?.tokens ?? liveTokens);
+      liveTokPerSec = Number(res?.decode_tok_s ?? liveTokPerSec);
+    } catch (e) {
+      smartError = String(e);
+    } finally {
+      smartTracing = false;
+    }
+  }
+
+  async function cancelSmartTrace() {
+    if (!inTauri || !smartTracing) return;
+    await invokeCmd("foundry_ai_cancel_batch").catch(() => {});
+  }
+
+  async function applySmartContours() {
+    if (!smartResult?.contours?.length || !onApplySmartContours) return;
+    await onApplySmartContours(smartResult.contours);
+  }
+
+  async function sendSmartToVecGlypher() {
+    if (!smartResult?.contours?.length || !onSendToVecGlypher) return;
+    await onSendToVecGlypher(smartResult.contours);
+  }
 
   function formatBytes(len) {
     if (!len) return "0 B";
@@ -230,6 +381,36 @@
 
     <div class="opts-col">
       <div class="mode-row">
+        <span class="opt-lbl">Tracer Engine</span>
+        <div class="mode-switch" role="radiogroup" aria-label="Tracer engine">
+          <button
+            type="button"
+            class="mode-btn"
+            class:active={tracerEngine === "bitmap"}
+            role="radio"
+            aria-checked={tracerEngine === "bitmap"}
+            onclick={() => (tracerEngine = "bitmap")}
+          >
+            <Scan size={11} />Fast Bitmap (Rust)
+          </button>
+          <button
+            type="button"
+            class="mode-btn"
+            class:active={tracerEngine === "ai_svg"}
+            role="radio"
+            aria-checked={tracerEngine === "ai_svg"}
+            onclick={() => {
+              tracerEngine = "ai_svg";
+              if (!svgStatus) refreshSvgBackend();
+            }}
+          >
+            <Sparkles size={11} />AI Smart Trace (Unlimited-SVG)
+          </button>
+        </div>
+      </div>
+
+      {#if tracerEngine === "bitmap"}
+      <div class="mode-row">
         <span class="opt-lbl">Trace Mode</span>
         <div class="mode-switch" role="radiogroup" aria-label="Trace mode">
           <button
@@ -289,6 +470,103 @@
           <Scan size={12} />Trace Into Active Glyph
         </button>
       </div>
+      {:else}
+        <div class="svg-ai-panel">
+          <div class="svg-status-row">
+            <span class="svg-pill" class:ready={svgStatus?.ready}>
+              {#if svgStatus?.active_source === "llama-swap"}
+                llama-swap connected
+              {:else if svgStatus?.active_source === "builtin"}
+                Built-in ready ({svgStatus.selected_quant})
+              {:else}
+                Model not downloaded
+              {/if}
+            </span>
+            <button type="button" class="mini" title="Refresh SVG backend" onclick={refreshSvgBackend} disabled={checkingSvg}>
+              <RefreshCw size={11} />
+            </button>
+            {#if !svgStatus?.ready && !pullingSvg}
+              <button type="button" class="btn-inline accent" onclick={downloadSvgModel} disabled={!inTauri}>
+                <Download size={11} />Download (~{((svgStatus?.approx_download_bytes ?? 4300000000) / (1024 ** 3)).toFixed(1)} GB)
+              </button>
+            {:else if pullingSvg}
+              <button type="button" class="btn-inline" onclick={cancelSvgDownload}>
+                <Square size={10} />Cancel ({Math.round(pullProgress?.percent ?? 0)}%)
+              </button>
+            {/if}
+          </div>
+
+          {#if pullingSvg && pullProgress}
+            <div class="svg-pull-hint num">{pullProgress.status} ({Math.round(pullProgress.percent ?? 0)}%)</div>
+          {/if}
+
+          <div class="mode-row">
+            <span class="opt-lbl">Preset</span>
+            <div class="mode-switch">
+              <button type="button" class="mode-btn" class:active={svgPreset === "exact"} onclick={() => (svgPreset = "exact")}>Exact</button>
+              <button type="button" class="mode-btn" class:active={svgPreset === "drawing"} onclick={() => (svgPreset = "drawing")}>Drawing</button>
+              <button type="button" class="mode-btn" class:active={svgPreset === "photo"} onclick={() => (svgPreset = "photo")}>Photo</button>
+            </div>
+          </div>
+
+          <div class="checks-action-row">
+            <div class="check-group">
+              <label class="toggle-chip" class:on={stripBg}>
+                <input type="checkbox" bind:checked={stripBg} />
+                <span>Strip Background</span>
+              </label>
+              <label class="toggle-chip" class:on={gentleAntiLoop}>
+                <input type="checkbox" bind:checked={gentleAntiLoop} />
+                <span>Anti-Loop (1.02)</span>
+              </label>
+            </div>
+
+            {#if smartTracing}
+              <button type="button" class="btn-inline" onclick={cancelSmartTrace}>
+                <Square size={11} />Cancel ({liveTokens} tok)
+              </button>
+            {:else}
+              <button
+                type="button"
+                class="btn-inline accent primary-trace"
+                disabled={busy || !imageBytes?.length || !svgStatus?.ready}
+                onclick={runAiSmartTrace}
+              >
+                <Sparkles size={12} />Run Smart Trace
+              </button>
+            {/if}
+          </div>
+
+          {#if liveSvgBlobUrl || smartTracing || smartError}
+            <div class="svg-live-box">
+              {#if liveSvgBlobUrl}
+                <img src={liveSvgBlobUrl} alt="Live SVG preview" class="svg-live-img" />
+              {/if}
+              <div class="svg-live-meta">
+                {#if smartTracing}
+                  <span class="num">{liveStage}: {liveTokens} tokens ({liveTokPerSec.toFixed(1)} tok/s)</span>
+                {:else if smartResult}
+                  <span class="num">{smartResult.contours?.length ?? 0} contours · {smartResult.tokens} tok ({smartResult.decode_tok_s.toFixed(1)} tok/s)</span>
+                  <div class="svg-apply-actions">
+                    <button type="button" class="btn-inline accent" disabled={!smartResult.contours?.length} onclick={applySmartContours}>
+                      <Check size={11} />Apply to Glyph
+                    </button>
+                    <button type="button" class="btn-inline" disabled={!smartResult.contours?.length} onclick={sendSmartToVecGlypher}>
+                      <WandSparkles size={11} />Send as VecGlypher Exemplar
+                    </button>
+                  </div>
+                {/if}
+                {#if smartResult?.warnings?.length}
+                  <div class="file-err">{smartResult.warnings.join(" · ")}</div>
+                {/if}
+                {#if smartError}
+                  <div class="file-err">{smartError}</div>
+                {/if}
+              </div>
+            </div>
+          {/if}
+        </div>
+      {/if}
     </div>
   </div>
 
@@ -825,5 +1103,61 @@
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
     gap: 6px 12px;
+  }
+  .svg-ai-panel {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .svg-status-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .svg-pill {
+    font: 600 10.5px var(--sans);
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: var(--field);
+    border: 1px solid var(--line);
+    color: var(--ink2);
+  }
+  .svg-pill.ready {
+    color: var(--accent-2);
+    border-color: var(--accent);
+  }
+  .svg-pull-hint {
+    font-size: 10.5px;
+    color: var(--ink2);
+  }
+  .svg-live-box {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 6px 8px;
+    border-radius: 8px;
+    background: var(--side);
+    border: 1px solid var(--line);
+  }
+  .svg-live-img {
+    width: 64px;
+    height: 64px;
+    object-fit: contain;
+    background: #fff;
+    border-radius: 6px;
+    border: 1px solid var(--line);
+  }
+  .svg-live-meta {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    font-size: 11px;
+    color: var(--ink2);
+  }
+  .svg-apply-actions {
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
   }
 </style>

@@ -228,6 +228,55 @@
     onclose = null,
   } = $props();
 
+  let exemplarImgInput = $state(null);
+  let importingStyleImg = $state(false);
+
+  async function handleImportStyleImage(e) {
+    const file = e.currentTarget?.files?.[0];
+    if (e.currentTarget) e.currentTarget.value = "";
+    if (!file || !inTauri || importingStyleImg) return;
+    importingStyleImg = true;
+    errorMsg = "";
+    statusMsg = "Vectorizing style image via Unlimited-SVG…";
+    try {
+      const imageBytes = Array.from(new Uint8Array(await file.arrayBuffer()));
+      const res = await invokeCmd("foundry_ai_vectorize_image", {
+        imageBytes,
+        preset: "exact",
+        seed: 0,
+        upm: Number(upm) || 1000,
+        stripBg: true,
+        gentleAntiLoop: false,
+        keepCanvas: false,
+        endpointOverride: null,
+      });
+      if (!res?.contours?.length) {
+        errorMsg = "Unlimited-SVG returned no glyph contours for that image.";
+        return;
+      }
+      const key = String(activeKey || (activeChar ? activeChar.codePointAt(0) : 65));
+      const existing = project?.glyphs?.[key];
+      const nextGlyph = {
+        ...(existing ?? {
+          name: activeChar || "A",
+          codepoint: Number(key) || 65,
+          advance_width: Math.round((Number(upm) || 1000) * 0.65),
+          left_side_bearing: 40,
+        }),
+        contours: res.contours,
+      };
+      if (onApplyGlyph) onApplyGlyph(nextGlyph);
+      if (!selectedExemplarKeys.includes(key) && selectedExemplarKeys.length < MAX_EXEMPLARS) {
+        selectedExemplarKeys = [...selectedExemplarKeys, key];
+      }
+      statusMsg = `Imported '${activeChar || "A"}' (${res.contours.length} contours) as exemplar.`;
+    } catch (err) {
+      errorMsg = String(err);
+    } finally {
+      importingStyleImg = false;
+    }
+  }
+
   // Backend config & status
   let provider = $state("builtin");
   let endpoint = $state(BUILTIN_DEFAULT_ENDPOINT);
@@ -1397,6 +1446,22 @@
         </div>
 
         <div class="exemplar-actions">
+          <input
+            bind:this={exemplarImgInput}
+            type="file"
+            accept=".png,.jpg,.jpeg,.bmp,.webp,image/*"
+            style="display:none"
+            onchange={handleImportStyleImage}
+          />
+          <button
+            type="button"
+            class="btn-inline compact"
+            disabled={isDisabled || importingStyleImg}
+            onclick={() => exemplarImgInput?.click()}
+            title="Vectorize an uploaded glyph image with Unlimited-SVG and add it as an exemplar"
+          >
+            {importingStyleImg ? "Vectorizing…" : "Import Style From Image"}
+          </button>
           <button
             type="button"
             class="btn-inline compact"

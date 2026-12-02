@@ -14,6 +14,7 @@ pub mod subset_closure;
 pub mod subset_rename;
 pub mod trace;
 pub mod typography;
+pub mod unlimited_svg;
 pub mod variable;
 pub mod vecglypher;
 pub mod vibe;

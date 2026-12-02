@@ -655,6 +655,21 @@
     }
   }
 
+  function handleApplySmartContours(contours) {
+    if (!vectorProject || !activeVectorGlyph || !contours?.length) return;
+    pushVectorUndo();
+    handleCanvasGlyphUpdate({ ...activeVectorGlyph, contours });
+    notify("ok", t("forge.traceTraced"), `${contours.length} contours`);
+  }
+
+  function handleSendSmartToVecGlypher(contours) {
+    if (!vectorProject || !activeVectorGlyph || !contours?.length) return;
+    pushVectorUndo();
+    handleCanvasGlyphUpdate({ ...activeVectorGlyph, contours });
+    vectorTab = "ai";
+    notify("ok", t("forge.traceTraced"), `${contours.length} contours → VecGlypher`);
+  }
+
   async function handleTraceSheet(bytes, colsCount, rowsCount, chars, opts) {
     if (!inTauri || !vectorProject || vectorBusy) return;
     vectorBusy = true;
@@ -1963,6 +1978,8 @@
               onTraceSheet={handleTraceSheet}
               onApplyOutlineStroke={handleApplyOutlineStroke}
               onApplyCalligraphy={handleApplyCalligraphy}
+              onApplySmartContours={handleApplySmartContours}
+              onSendToVecGlypher={handleSendSmartToVecGlypher}
               onclose={() => (traceDrawerOpen = false)}
             />
           {/if}
